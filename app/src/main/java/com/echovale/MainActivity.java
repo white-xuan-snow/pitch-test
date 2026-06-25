@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat;
 
 import com.echovale.audio.FileDecodeSource;
 import com.echovale.dsp.pipeline.PitchPipeline;
+import com.echovale.dsp.queue.ClipBuffer;
 import com.echovale.dsp.register.NoOpClassifier;
 import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.smooth.MedianPitchSmoother;
@@ -36,6 +37,7 @@ public class MainActivity extends AppCompatActivity {
     private PitchPipeline pipe;
     private TextView tvStatus;
     private PianoRollView pianoRoll;
+    private final ClipBuffer clipBuffer = new ClipBuffer();
     private ActivityResultLauncher<String[]> openDoc;
     private ActivityResultLauncher<String[]> permLauncher;
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
@@ -92,6 +94,7 @@ public class MainActivity extends AppCompatActivity {
         btnSys.setOnClickListener(v -> {
             if (pipe != null) { pipe.stop(); pipe = null; }
             pianoRoll.clear();
+            clipBuffer.clear();
             MediaProjectionManager mpm = (MediaProjectionManager)
                     getSystemService(Context.MEDIA_PROJECTION_SERVICE);
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent());
@@ -104,12 +107,14 @@ public class MainActivity extends AppCompatActivity {
         stopService(new Intent(this, CaptureService.class));
         if (pipe != null) pipe.stop();
         pianoRoll.clear();
+        clipBuffer.clear();
         FileDecodeSource src = new FileDecodeSource(this, uri);
         pipe = new PitchPipeline(
                 src,
                 new NoOpClassifier(),
                 ev -> runOnUiThread(() -> {
                     pianoRoll.onPitchEvent(ev);
+                    clipBuffer.append(ev);
                     tvStatus.setText(ev.toString());
                 }),
                 SystemClock::elapsedRealtime,
@@ -124,9 +129,11 @@ public class MainActivity extends AppCompatActivity {
         // 切到麦克风：停止文件管线
         if (pipe != null) { pipe.stop(); pipe = null; }
         pianoRoll.clear();
+        clipBuffer.clear();
         // 设置 sink 供 CaptureService 使用
         CaptureService.sink = ev -> runOnUiThread(() -> {
             pianoRoll.onPitchEvent(ev);
+            clipBuffer.append(ev);
             tvStatus.setText(ev.toString());
         });
         CaptureService.start(this, SourceKind.MICROPHONE);
@@ -137,6 +144,7 @@ public class MainActivity extends AppCompatActivity {
         // 设置 sink 供 CaptureService 使用
         CaptureService.sink = ev -> runOnUiThread(() -> {
             pianoRoll.onPitchEvent(ev);
+            clipBuffer.append(ev);
             tvStatus.setText(ev.toString());
         });
         CaptureService.start(this, SourceKind.SYSTEM, resultCode, data);

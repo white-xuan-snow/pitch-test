@@ -34,6 +34,21 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <!-- 声区分析占位（右上角浮层，待接入真实分类器后替换） -->
+    <TextView
+        android:id="@+id/tvRegister"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:layout_marginEnd="8dp"
+        android:padding="4dp"
+        android:text="@string/register_placeholder"
+        android:textColor="@color/text_secondary"
+        android:textSize="@dimen/text_caption"
+        android:background="@color/bg_surface"
+        app:layout_constraintTop_toTopOf="@+id/pianoRoll"
+        app:layout_constraintEnd_toEndOf="parent" />
+
     <!-- 底部控制条 -->
     <Button
         android:id="@+id/btnFile"
