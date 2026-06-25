@@ -1,0 +1,156 @@
+package com.echovale.dsp.pipeline;
+
+import be.tarsos.dsp.AudioDispatcher;
+import be.tarsos.dsp.pitch.PitchDetectionHandler;
+import be.tarsos.dsp.pitch.PitchProcessor;
+import com.echovale.dsp.PitchDetection;
+import com.echovale.dsp.note.Note;
+import com.echovale.dsp.note.PitchToNoteConverter;
+import com.echovale.dsp.queue.PcmFrameQueue;
+import com.echovale.dsp.queue.PcmFrameQueueInputStream;
+import com.echovale.dsp.register.PitchEvent;
+import com.echovale.dsp.register.VoiceRegisterClassifier;
+import com.echovale.dsp.smooth.PitchSmoother;
+import com.echovale.dsp.source.AudioSource;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+
+/**
+ * 音高管线：把音频源接线到 YIN 检测 + 平滑链 + 音名转换，输出 {@link PitchEvent}。
+ *
+ * <p>数据流：{@link AudioSource} → {@link PcmFrameQueue}(64) → {@link PcmFrameQueueInputStream}
+ * → {@link AudioDispatcher}(YIN, 2048/1024) → 平滑链 {@code Median→Octave→OneEuro}
+ * → {@link PitchToNoteConverter} → {@link PitchEvent} → sink。
+ *
+ * <p>决策 D23：时间戳通过注入的 {@link LongSupplier clock} 获取（app 传
+ * {@code SystemClock.elapsedRealtime()::getAsLong}，测试传确定性递增时钟），
+ * 使本类可在纯 JVM 测试且不引用任何 Android 类。
+ *
+ * <p>线程模型：{@link #start()} 起两个线程——源线程推帧入队，dispatcher 线程读流出帧并检测。
+ * {@link #stop()} 停源 + 关队列（使 read 返 -1，dispatcher 自然退出）+ 有界等待线程终止。
+ */
+public class PitchPipeline {
+
+    private static final int QUEUE_CAPACITY = 64;   // D22
+    private static final float SAMPLE_RATE = 44100f;
+    private static final int BUFFER_SIZE = 2048;
+    private static final int OVERLAP = 1024;
+
+    private final AudioSource source;
+    private final List<PitchSmoother> chain;
+    private final VoiceRegisterClassifier classifier;
+    private final Consumer<PitchEvent> sink;
+    private final LongSupplier clock;
+    private final PitchToNoteConverter converter = new PitchToNoteConverter();
+
+    private PcmFrameQueue queue;
+    private AudioDispatcher dispatcher;
+    private Thread dispatcherThread;
+
+    /**
+     * 主构造：显式时钟（app 与测试都用它，D23）。
+     *
+     * @param source     音频源（麦克风/文件/系统）
+     * @param chain      平滑链（如 Median→Octave→OneEuro）
+     * @param classifier 声区分类器（首版用 NoOpClassifier）
+     * @param sink       事件消费者（UI 回调）
+     * @param clock      单调时钟（ms），用于 PitchDetection 时间戳
+     */
+    public PitchPipeline(AudioSource source,
+                         List<PitchSmoother> chain,
+                         VoiceRegisterClassifier classifier,
+                         Consumer<PitchEvent> sink,
+                         LongSupplier clock) {
+        this.source = source;
+        this.chain = chain;
+        this.classifier = classifier;
+        this.sink = sink;
+        this.clock = clock;
+    }
+
+    /** varargs 便捷重载（仍要求显式时钟，避免隐藏 wall-clock 依赖）。 */
+    public PitchPipeline(AudioSource source,
+                         VoiceRegisterClassifier classifier,
+                         Consumer<PitchEvent> sink,
+                         LongSupplier clock,
+                         PitchSmoother... chain) {
+        this(source, Arrays.asList(chain), classifier, sink, clock);
+    }
+
+    /** 启动管线：起源线程推送帧，起 dispatcher 线程检测 + 平滑 + 输出。 */
+    public void start() {
+        queue = new PcmFrameQueue(QUEUE_CAPACITY);
+        source.start(queue::offer);
+
+        PcmFrameQueueInputStream stream = new PcmFrameQueueInputStream(queue);
+        dispatcher = new AudioDispatcher(stream, BUFFER_SIZE, OVERLAP);
+
+        PitchDetectionHandler handler = (result, event) -> {
+            long ts = clock.getAsLong();
+            float pitch = result.getPitch();
+            PitchDetection det = (result.isPitched()
+                    && !Float.isNaN(pitch) && pitch > 0)
+                    ? new PitchDetection(pitch, result.getProbability(), ts)
+                    : PitchDetection.unvoiced(ts);
+            for (PitchSmoother s : chain) {
+                det = s.process(det);
+            }
+            PitchEvent pe = det.isVoiced()
+                    ? toEvent(ts, det)
+                    : PitchEvent.unvoiced(ts);
+            classifier.classify(pe);
+            sink.accept(pe);
+        };
+
+        dispatcher.addAudioProcessor(new PitchProcessor(
+                PitchProcessor.PitchEstimationAlgorithm.YIN, SAMPLE_RATE, BUFFER_SIZE, handler));
+
+        dispatcherThread = new Thread(dispatcher::run, "PitchPipeline-Dispatcher");
+        dispatcherThread.start();
+    }
+
+    /**
+     * 停止管线：停源 → 关队列（使 read 返 -1，dispatcher 自然退出）→ 有界等待线程终止。
+     * 若 2s 未终止则强制中断（兜底，正常不触发）。
+     */
+    public void stop() {
+        source.stop();
+        if (queue != null) {
+            queue.close();
+        }
+        if (dispatcherThread != null) {
+            try {
+                dispatcherThread.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (dispatcherThread.isAlive()) {
+                System.err.println("PitchPipeline: dispatcher 未在 2s 内终止，强制中断");
+                dispatcherThread.interrupt();
+            }
+        }
+    }
+
+    /** 等待 dispatcher 线程终止（测试用），返回是否已终止。 */
+    public boolean awaitTermination(long timeoutMs) {
+        if (dispatcherThread == null) {
+            return true;
+        }
+        try {
+            dispatcherThread.join(timeoutMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return !dispatcherThread.isAlive();
+    }
+
+    /** 把平滑后的 PitchDetection 转换为 PitchEvent（含音名、cents）。 */
+    private PitchEvent toEvent(long ts, PitchDetection det) {
+        Note note = converter.convert(det.getFrequency());
+        return new PitchEvent(ts, det.getFrequency(), note.getMidi(),
+                note.getName(), note.getCents(), det.getProbability(), true);
+    }
+}
