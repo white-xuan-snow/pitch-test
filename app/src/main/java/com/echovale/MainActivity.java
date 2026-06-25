@@ -1,8 +1,10 @@
 package com.echovale;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -36,6 +38,7 @@ public class MainActivity extends AppCompatActivity {
     private PianoRollView pianoRoll;
     private ActivityResultLauncher<String[]> openDoc;
     private ActivityResultLauncher<String[]> permLauncher;
+    private ActivityResultLauncher<Intent> screenCaptureLauncher;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,6 +77,25 @@ public class MainActivity extends AppCompatActivity {
                         Manifest.permission.POST_NOTIFICATIONS});
             }
         });
+
+        // 系统内录：先请求屏幕采集授权 → 启动服务
+        Button btnSys = findViewById(R.id.btnSys);
+        screenCaptureLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    if (result.getResultCode() == RESULT_OK && result.getData() != null) {
+                        startSystem(result.getResultCode(), result.getData());
+                    } else {
+                        Toast.makeText(this, "需要屏幕采集授权", Toast.LENGTH_SHORT).show();
+                    }
+                });
+        btnSys.setOnClickListener(v -> {
+            if (pipe != null) { pipe.stop(); pipe = null; }
+            pianoRoll.clear();
+            MediaProjectionManager mpm = (MediaProjectionManager)
+                    getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            screenCaptureLauncher.launch(mpm.createScreenCaptureIntent());
+        });
     }
 
     /** 构造 FileDecodeSource + PitchPipeline，sink 同时推给卷帘和状态条。 */
@@ -108,6 +130,16 @@ public class MainActivity extends AppCompatActivity {
             tvStatus.setText(ev.toString());
         });
         CaptureService.start(this, SourceKind.MICROPHONE);
+    }
+
+    /** 启动系统内录前台服务（C5 时序：用户已授权 → 服务内 getMediaProjection）。 */
+    private void startSystem(int resultCode, Intent data) {
+        // 设置 sink 供 CaptureService 使用
+        CaptureService.sink = ev -> runOnUiThread(() -> {
+            pianoRoll.onPitchEvent(ev);
+            tvStatus.setText(ev.toString());
+        });
+        CaptureService.start(this, SourceKind.SYSTEM, resultCode, data);
     }
 
     @Override

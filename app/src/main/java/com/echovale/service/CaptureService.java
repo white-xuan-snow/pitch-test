@@ -8,6 +8,8 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
@@ -15,6 +17,7 @@ import android.util.Log;
 import com.echovale.MainActivity;
 import com.echovale.R;
 import com.echovale.audio.MicrophoneSource;
+import com.echovale.audio.SystemAudioSource;
 import com.echovale.dsp.pipeline.PitchPipeline;
 import com.echovale.dsp.register.NoOpClassifier;
 import com.echovale.dsp.register.PitchEvent;
@@ -35,6 +38,8 @@ public class CaptureService extends Service {
 
     private static final String TAG = "CaptureService";
     private static final String EXTRA_KIND = "source_kind";
+    private static final String EXTRA_RESULT_CODE = "result_code";
+    private static final String EXTRA_RESULT_DATA = "result_data";
     private static final int NOTIF_ID = 1001;
     private static final String CHANNEL_ID = "pitch_capture";
 
@@ -43,11 +48,22 @@ public class CaptureService extends Service {
 
     private PitchPipeline pipe;
     private AudioSource source;
+    private MediaProjection mediaProjection;
+    private Intent pendingIntent; // 保存 onStartCommand 的 intent
 
-    /** 便捷启动方法。 */
+    /** 便捷启动方法（麦克风）。 */
     public static void start(Context ctx, SourceKind kind) {
         Intent intent = new Intent(ctx, CaptureService.class);
         intent.putExtra(EXTRA_KIND, kind.name());
+        ctx.startForegroundService(intent);
+    }
+
+    /** 便捷启动方法（系统内录，需传 MediaProjection 授权结果）。 */
+    public static void start(Context ctx, SourceKind kind, int resultCode, Intent data) {
+        Intent intent = new Intent(ctx, CaptureService.class);
+        intent.putExtra(EXTRA_KIND, kind.name());
+        intent.putExtra(EXTRA_RESULT_CODE, resultCode);
+        intent.putExtra(EXTRA_RESULT_DATA, data);
         ctx.startForegroundService(intent);
     }
 
@@ -74,19 +90,41 @@ public class CaptureService extends Service {
         SourceKind currentKind = (source != null) ? source.kind() : null;
         if (currentKind != kind) {
             stopPipeline();
-            startPipeline(kind);
+            startPipeline(kind, intent);
         }
 
         return START_STICKY;
     }
 
-    private void startPipeline(SourceKind kind) {
+    private void startPipeline(SourceKind kind, Intent intent) {
         if (kind == SourceKind.MICROPHONE) {
             source = new MicrophoneSource();
         } else if (kind == SourceKind.SYSTEM) {
-            // Stage 5: SystemAudioSource
-            Log.w(TAG, "系统内录源尚未实现（Stage 5）");
-            return;
+            // C5: getMediaProjection 必须在 startForeground(MEDIA_PROJECTION) 之后
+            int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+            Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent.class);
+            if (resultCode == 0 || data == null) {
+                Log.e(TAG, "缺少 MediaProjection 授权数据");
+                return;
+            }
+            MediaProjectionManager mpm = (MediaProjectionManager)
+                    getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            // C3: 每会话全新实例，不缓存
+            mediaProjection = mpm.getMediaProjection(resultCode, data);
+            if (mediaProjection == null) {
+                Log.e(TAG, "getMediaProjection 返回 null");
+                return;
+            }
+            // C4: 必须注册 Callback（含 onStop 释放）
+            mediaProjection.registerCallback(new MediaProjection.Callback() {
+                @Override
+                public void onStop() {
+                    Log.i(TAG, "MediaProjection onStop");
+                    stopPipeline();
+                    stopSelf();
+                }
+            }, null);
+            source = new SystemAudioSource(mediaProjection);
         } else {
             Log.w(TAG, "文件源不经过此服务");
             return;
@@ -116,6 +154,10 @@ public class CaptureService extends Service {
             pipe = null;
         }
         source = null;
+        if (mediaProjection != null) {
+            try { mediaProjection.stop(); } catch (Exception ignored) { }
+            mediaProjection = null;
+        }
     }
 
     @Override

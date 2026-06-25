@@ -206,7 +206,38 @@ PitchTest/
 | 帧长 | 1024 样本 | 每次读取 |
 | 编码 | PCM_FLOAT（首选）/ PCM_16BIT（降级） | D13 |
 
-## 十二、开发约定
+## 十二、音频源（系统内录）
+
+录制手机正在播放的声音（如音乐 App），用 `AudioPlaybackCaptureConfiguration` + `MediaProjection` 实现。
+
+### 它做了什么
+
+1. **授权流程**：用户点"系统"按钮 → 弹出系统屏幕采集授权窗 → 用户同意后，`resultCode` + `Intent` 传给 `CaptureService`。
+2. **前台服务**：`CaptureService` 以 `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` 类型启动前台服务（C2 清单已声明）。
+3. **MediaProjection**：服务内调 `getMediaProjection(resultCode, data)` 获取实例（C3 每会话全新、不缓存），并注册 `Callback`（C4 必须在操作前注册），`onStop` 时自动停止管线。
+4. **采集配置**：`AudioPlaybackCaptureConfiguration` 只采 `USAGE_MEDIA` / `USAGE_GAME` / `USAGE_UNKNOWN` 三类播放（C5 可采 usage 约束）。
+5. **降级（D13）**：首选 PCM_FLOAT，不支持则回退 PCM_16BIT 再转 float。
+6. **限制**：只能采集允许被捕获的应用（`allowAudioPlaybackCapture=true`），部分 App 会禁止。
+
+### Android 14 时序约束（C3/C4/C5）
+
+| 约束 | 说明 |
+|------|------|
+| C3 单次使用 | `MediaProjection` 实例每会话全新，不缓存复用 |
+| C4 先注册 Callback | `registerCallback` 必须在任何操作前调用，`onStop` 时释放资源 |
+| C5 先前台后获取 | `getMediaProjection` 必须在 `startForeground(MEDIA_PROJECTION)` 之后调用 |
+
+### 关键参数
+
+| 参数 | 值 | 通俗解释 |
+|------|-----|---------|
+| 采样率 | 44100 Hz | 统一格式 |
+| 声道 | 单声道 | 降混到 mono |
+| 帧长 | 1024 样本 | 每次读取 |
+| 采集 usage | MEDIA / GAME / UNKNOWN | 只采这三类播放 |
+| 编码 | PCM_FLOAT（首选）/ PCM_16BIT（降级） | D13 |
+
+## 十三、开发约定
 
 - **TDD**：`core-dsp` 纯逻辑先写测试再写实现（红-绿-重构）。
 - **提交规范**：Conventional Commits，如 `feat(dsp): add pitch-to-note converter`。
