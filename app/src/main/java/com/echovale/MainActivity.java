@@ -17,15 +17,16 @@ import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.smooth.MedianPitchSmoother;
 import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
+import com.echovale.ui.PianoRollView;
 
 /**
- * 主界面入口：文件源 → PitchPipeline → tvStatus 文本验证（Stage 2 收尾）。
- * 后续阶段替换为 PianoRollView 实时卷帘。
+ * 主界面入口：文件源 → PitchPipeline → 钢琴卷帘 + 状态条（Stage 3）。
  */
 public class MainActivity extends AppCompatActivity {
 
     private PitchPipeline pipe;
     private TextView tvStatus;
+    private PianoRollView pianoRoll;
     private ActivityResultLauncher<String[]> openDoc;
 
     @Override
@@ -34,6 +35,7 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         tvStatus = findViewById(R.id.tvStatus);
+        pianoRoll = findViewById(R.id.pianoRoll);
         Button btnFile = findViewById(R.id.btnFile);
 
         openDoc = registerForActivityResult(
@@ -42,14 +44,18 @@ public class MainActivity extends AppCompatActivity {
         btnFile.setOnClickListener(v -> openDoc.launch(new String[]{"audio/*"}));
     }
 
-    /** 构造 FileDecodeSource + PitchPipeline，sink 显示 PitchEvent.toString()。 */
+    /** 构造 FileDecodeSource + PitchPipeline，sink 同时推给卷帘和状态条。 */
     private void startFile(Uri uri) {
         if (pipe != null) pipe.stop();
+        pianoRoll.clear();
         FileDecodeSource src = new FileDecodeSource(this, uri);
         pipe = new PitchPipeline(
                 src,
                 new NoOpClassifier(),
-                ev -> runOnUiThread(() -> tvStatus.setText(ev.toString())),
+                ev -> runOnUiThread(() -> {
+                    pianoRoll.onPitchEvent(ev);
+                    tvStatus.setText(ev.toString());
+                }),
                 SystemClock::elapsedRealtime,
                 new MedianPitchSmoother(0.9, 5),
                 new OctaveConsistencyFilter(),
