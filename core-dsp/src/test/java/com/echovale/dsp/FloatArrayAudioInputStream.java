@@ -1,5 +1,6 @@
 package com.echovale.dsp;
 
+import com.echovale.dsp.audio.PcmConverters;
 import be.tarsos.dsp.io.TarsosDSPAudioFormat;
 import be.tarsos.dsp.io.TarsosDSPAudioInputStream;
 
@@ -20,14 +21,9 @@ class FloatArrayAudioInputStream implements TarsosDSPAudioInputStream {
     private final long frameLength;
 
     FloatArrayAudioInputStream(float[] samples, float sampleRate) {
-        // float[-1,1] → 16-bit signed little-endian
+        // float[-1,1] → 16-bit signed little-endian（复用 PcmConverters，消除重复编码逻辑）
         data = new byte[samples.length * 2];
-        for (int i = 0; i < samples.length; i++) {
-            double clamped = Math.max(-1.0, Math.min(1.0, samples[i]));
-            short s = (short) (clamped * 32767.0);
-            data[2 * i] = (byte) (s & 0xFF);
-            data[2 * i + 1] = (byte) ((s >> 8) & 0xFF);
-        }
+        PcmConverters.floatToPcm16(samples, 0, samples.length, data);
         // 44100Hz, 16-bit, 单声道, signed=true(PCM_SIGNED), bigEndian=false(little-endian)
         // 注意：参数顺序同 javax.sound.sampled.AudioFormat —— 第4参 signed，第5参 bigEndian
         format = new TarsosDSPAudioFormat(sampleRate, 16, 1, true, false);
