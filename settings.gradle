@@ -20,3 +20,13 @@ dependencyResolutionManagement {
 rootProject.name = "PitchTest"
 include ':core-dsp'
 include ':app'
+
+// 修复：工程路径含空格(TRAE SOLO CN)，AGP 8.13 的 AAPT2 在该路径下创建 stableIds.txt
+// 时报 Windows ERROR_INVALID_DATA(13)，导致 :app:processDebugResources 失败。
+// 将 :app 构建输出重定向到无空格路径规避；:core-dsp 是纯 Java 不经 AAPT2，保持原位。
+// 注意：beforeProject 闭包需用显式参数 p，否则属性会错误地解析到 Settings 对象。
+gradle.beforeProject { p ->
+    if (p.path == ':app') {
+        p.buildDir = p.file("C:/Users/30531/echovale-build/${p.name}")
+    }
+}
