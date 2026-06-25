@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">音高测试</string>
+    <string name="btn_select_file">选文件</string>
+    <string name="status_hint">请选择音频文件</string>
 </resources>
