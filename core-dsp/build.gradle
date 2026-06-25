@@ -23,5 +23,6 @@ test {
     useJUnit()
     testLogging {
         events "passed", "skipped", "failed"
+        showStandardStreams = true
     }
 }
