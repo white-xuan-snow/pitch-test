@@ -1,14 +1,19 @@
 package com.echovale;
 
+import android.Manifest;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.widget.Button;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 
 import com.echovale.audio.FileDecodeSource;
 import com.echovale.dsp.pipeline.PitchPipeline;
@@ -17,10 +22,12 @@ import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.smooth.MedianPitchSmoother;
 import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
+import com.echovale.dsp.source.SourceKind;
+import com.echovale.service.CaptureService;
 import com.echovale.ui.PianoRollView;
 
 /**
- * 主界面入口：文件源 → PitchPipeline → 钢琴卷帘 + 状态条（Stage 3）。
+ * 主界面入口：文件源 / 麦克风 → PitchPipeline → 钢琴卷帘 + 状态条（Stage 4）。
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -28,6 +35,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView tvStatus;
     private PianoRollView pianoRoll;
     private ActivityResultLauncher<String[]> openDoc;
+    private ActivityResultLauncher<String[]> permLauncher;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -37,15 +45,41 @@ public class MainActivity extends AppCompatActivity {
         tvStatus = findViewById(R.id.tvStatus);
         pianoRoll = findViewById(R.id.pianoRoll);
         Button btnFile = findViewById(R.id.btnFile);
+        Button btnMic = findViewById(R.id.btnMic);
 
         openDoc = registerForActivityResult(
                 new ActivityResultContracts.OpenDocument(),
                 uri -> { if (uri != null) startFile(uri); });
         btnFile.setOnClickListener(v -> openDoc.launch(new String[]{"audio/*"}));
+
+        // 权限请求 → 麦克风
+        permLauncher = registerForActivityResult(
+                new ActivityResultContracts.RequestMultiplePermissions(),
+                result -> {
+                    Boolean mic = result.get(Manifest.permission.RECORD_AUDIO);
+                    if (mic != null && mic) {
+                        startMic();
+                    } else {
+                        Toast.makeText(this, "需要录音权限", Toast.LENGTH_SHORT).show();
+                    }
+                });
+        btnMic.setOnClickListener(v -> {
+            boolean hasMic = ContextCompat.checkSelfPermission(this,
+                    Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            if (hasMic) {
+                startMic();
+            } else {
+                permLauncher.launch(new String[]{
+                        Manifest.permission.RECORD_AUDIO,
+                        Manifest.permission.POST_NOTIFICATIONS});
+            }
+        });
     }
 
     /** 构造 FileDecodeSource + PitchPipeline，sink 同时推给卷帘和状态条。 */
     private void startFile(Uri uri) {
+        // 切到文件源：停止前台服务
+        stopService(new Intent(this, CaptureService.class));
         if (pipe != null) pipe.stop();
         pianoRoll.clear();
         FileDecodeSource src = new FileDecodeSource(this, uri);
@@ -63,9 +97,23 @@ public class MainActivity extends AppCompatActivity {
         pipe.start();
     }
 
+    /** 启动麦克风前台服务。 */
+    private void startMic() {
+        // 切到麦克风：停止文件管线
+        if (pipe != null) { pipe.stop(); pipe = null; }
+        pianoRoll.clear();
+        // 设置 sink 供 CaptureService 使用
+        CaptureService.sink = ev -> runOnUiThread(() -> {
+            pianoRoll.onPitchEvent(ev);
+            tvStatus.setText(ev.toString());
+        });
+        CaptureService.start(this, SourceKind.MICROPHONE);
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
         if (pipe != null) pipe.stop();
+        stopService(new Intent(this, CaptureService.class));
     }
 }
