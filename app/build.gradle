@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.echovale'
+    compileSdk 36          // 本机已安装 platform android-36
+
+    defaultConfig {
+        applicationId "com.echovale.pitchtest"
+        minSdk 34          // 适配 Android 14 及以上
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    buildFeatures {
+        // 离线模式(D11)：androidx.databinding:viewbinding:8.13.2 运行时 jar 未缓存，
+        // 暂关闭 viewBinding；后续 UI 阶段如需可联网后开启或 vendored 该 jar。现用 findViewById。
+        viewBinding false
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+dependencies {
+    // 纯 DSP 逻辑模块（音名转换、平滑、声区接口）
+    implementation project(':core-dsp')
+    // TarsosDSP core：YIN 音高检测（仅 core，勿引 jvm）
+    implementation 'be.tarsos.dsp:core:2.5'
+
+    // 使用本机已缓存的 AndroidX 版本，减少下载
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'com.google.android.material:material:1.13.0'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.1'
+
+    // 离线策略(D11)：使用 vendored 的 JUnit4（本机未缓存 JUnit5/AssertJ 及其传递依赖）
+    testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.withType(Test).configureEach {
+    useJUnit()
+}

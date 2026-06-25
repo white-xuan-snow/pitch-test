@@ -1,0 +1,22 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        // 本地离线仓库：内置 TarsosDSP / JUnit4 / hamcrest（vendor 在 libs/ 下）
+        maven { url = file("libs") }
+        google()
+        mavenCentral()
+        // TarsosDSP 官方仓库（联网时备用，离线构建走上面的本地仓库）
+        maven { url 'https://mvn.0110.be/releases' }
+    }
+}
+
+rootProject.name = "PitchTest"
+include ':core-dsp'
+include ':app'

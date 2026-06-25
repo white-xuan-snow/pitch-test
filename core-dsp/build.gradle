@@ -1,0 +1,27 @@
+plugins {
+    id 'java-library'
+}
+
+// 纯 Java 库，不依赖 Android，可在普通 JVM 上跑单元测试（TDD 友好）
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+}
+
+// 仓库已在 settings.gradle 的 dependencyResolutionManagement 中统一声明：
+// 本地 libs/（TarsosDSP/JUnit4）+ google + mavenCentral + 0110.be
+
+dependencies {
+    // TarsosDSP core：YIN 音高检测、AudioDispatcher 调度、UniversalAudioInputStream 流抽象
+    // 注意：不要引入 be.tarsos.dsp:jvm，它依赖桌面端 javax.sound，Android 不存在
+    implementation 'be.tarsos.dsp:core:2.5'
+
+    testImplementation 'junit:junit:4.13.2'
+}
+
+test {
+    useJUnit()
+    testLogging {
+        events "passed", "skipped", "failed"
+    }
+}

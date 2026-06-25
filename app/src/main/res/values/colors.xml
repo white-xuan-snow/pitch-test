@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 暗色"录音棚控制台"主题色板 -->
+    <color name="bg_deep">#0E1116</color>
+    <color name="bg_surface">#161B22</color>
+    <color name="bg_surface_alt">#1E2530</color>
+    <color name="grid_line">#262D38</color>
+    <color name="text_primary">#E6EDF3</color>
+    <color name="text_secondary">#8B949E</color>
+
+    <!-- 强调色：电光青（发声曲线） / 暖琥珀（游标/占位） -->
+    <color name="accent_cyan">#38E1C3</color>
+    <color name="accent_amber">#F2A65A</color>
+
+    <!-- 钢琴键 -->
+    <color name="key_white">#C9D1D9</color>
+    <color name="key_black">#2A3038</color>
+
+    <color name="ic_launcher_background">#0E1116</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

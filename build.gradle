@@ -1,0 +1,6 @@
+// 根项目构建脚本：只声明插件版本，不在此应用
+// 使用本机已缓存的 AGP 8.13.2，匹配 Gradle 8.13
+// 注：core-dsp 是纯 java-library（Gradle 内置插件），无需 com.android.library
+plugins {
+    id 'com.android.application' version '8.13.2' apply false
+}
