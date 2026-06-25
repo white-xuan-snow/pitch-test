@@ -16,8 +16,10 @@ import android.util.Log;
 
 import com.echovale.MainActivity;
 import com.echovale.R;
+import com.echovale.audio.AudioCacheManager;
 import com.echovale.audio.MicrophoneSource;
 import com.echovale.audio.SystemAudioSource;
+import com.echovale.dsp.filter.VoiceFilter;
 import com.echovale.dsp.pipeline.PitchPipeline;
 import com.echovale.dsp.register.NoOpClassifier;
 import com.echovale.dsp.register.PitchEvent;
@@ -45,6 +47,24 @@ public class CaptureService extends Service {
 
     /** Activity 设置的 sink，service 的 PitchPipeline 把事件推到这里。 */
     public static volatile Consumer<PitchEvent> sink;
+
+    /** Activity 设置的音频缓存管理器（v2：录制时落盘）。 */
+    public static volatile AudioCacheManager audioCache;
+
+    /** Activity 设置的人声过滤配置。 */
+    public static volatile VoiceFilterConfig voiceFilterConfig;
+
+    /** 人声过滤配置值对象。 */
+    public static class VoiceFilterConfig {
+        public final boolean enabled;
+        public final float lowCut;
+        public final float highCut;
+        public VoiceFilterConfig(boolean enabled, float lowCut, float highCut) {
+            this.enabled = enabled;
+            this.lowCut = lowCut;
+            this.highCut = highCut;
+        }
+    }
 
     private PitchPipeline pipe;
     private AudioSource source;
@@ -136,8 +156,40 @@ public class CaptureService extends Service {
             return;
         }
 
+        // v2: 用 VoiceFilter 包装 AudioSource（过滤后人声才送 YIN）
+        final VoiceFilter vf;
+        VoiceFilterConfig vfc = voiceFilterConfig;
+        if (vfc != null && vfc.enabled) {
+            vf = new VoiceFilter(vfc.lowCut, vfc.highCut, 44100);
+        } else {
+            vf = null;
+        }
+        final AudioCacheManager cache = audioCache;
+        final AudioSource rawSource = source;
+        final AudioSource filteredSource = new AudioSource() {
+            @Override
+            public void start(Consumer<float[]> downstream) {
+                rawSource.start(frames -> {
+                    // 缓存原始音频（未过滤）
+                    if (cache != null) cache.writeFrames(frames);
+                    // 过滤后送 YIN
+                    if (vf != null) {
+                        float[] out = new float[frames.length];
+                        vf.process(frames, out);
+                        downstream.accept(out);
+                    } else {
+                        downstream.accept(frames);
+                    }
+                });
+            }
+            @Override
+            public void stop() { rawSource.stop(); }
+            @Override
+            public SourceKind kind() { return rawSource.kind(); }
+        };
+
         pipe = new PitchPipeline(
-                source,
+                filteredSource,
                 new NoOpClassifier(),
                 s,
                 SystemClock::elapsedRealtime,
