@@ -30,7 +30,7 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         app:layout_constraintTop_toBottomOf="@+id/tvStatus"
-        app:layout_constraintBottom_toTopOf="@+id/btnFile"
+        app:layout_constraintBottom_toTopOf="@+id/timelineBar"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
@@ -49,14 +49,23 @@
         app:layout_constraintTop_toTopOf="@+id/pianoRoll"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!-- 底部控制条 -->
+    <!-- 时间轴+播放控制条 -->
+    <com.echovale.ui.TimelineBar
+        android:id="@+id/timelineBar"
+        android:layout_width="0dp"
+        android:layout_height="56dp"
+        app:layout_constraintBottom_toTopOf="@+id/btnFile"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
+
+    <!-- 底部按钮栏：源按钮 + 设置 -->
     <Button
         android:id="@+id/btnFile"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_select_file"
-        android:layout_marginEnd="16dp"
-        android:layout_marginBottom="32dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="16dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toStartOf="@+id/btnMic"
         app:layout_constraintStart_toStartOf="parent"
@@ -67,7 +76,8 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_mic"
-        android:layout_marginBottom="32dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="16dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toStartOf="@+id/btnSys"
         app:layout_constraintStart_toEndOf="@+id/btnFile" />
@@ -77,10 +87,20 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_system"
-        android:layout_marginStart="16dp"
-        android:layout_marginBottom="32dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="16dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toStartOf="@+id/btnSettings"
+        app:layout_constraintStart_toEndOf="@+id/btnMic" />
+
+    <Button
+        android:id="@+id/btnSettings"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/btn_settings"
+        android:layout_marginBottom="16dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toEndOf="@+id/btnMic" />
+        app:layout_constraintStart_toEndOf="@+id/btnSys" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>
