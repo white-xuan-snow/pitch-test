@@ -179,7 +179,34 @@ PitchTest/
 - **声区识别**首版不提供，UI 预留位置显示"待接入"。
 - YIN 偶尔会出现八度误差（半倍/倍频），已用中值滤波 + 八度一致性校验缓解。
 
-## 十一、开发约定
+## 十一、音频源（麦克风）
+
+麦克风实时采集声音，用 `AudioRecord` 读取 PCM 数据。
+
+### 它做了什么
+
+1. **采集**：`AudioRecord` 用 MIC 音源，44100Hz、单声道、PCM_FLOAT 格式。每次读 1024 样本，推给 `PitchPipeline`。
+2. **降级（D13）**：如果设备不支持 PCM_FLOAT，自动回退到 PCM_16BIT，再用 `PcmConverters` 转 float。
+3. **前台服务**：Android 14 要求麦克风采集必须在**前台服务**中进行。`CaptureService` 负责显示通知、管理生命周期。
+4. **权限**：需要 `RECORD_AUDIO`（录音）和 `POST_NOTIFICATIONS`（前台服务通知）两个权限。
+
+### Android 14 前台服务约束（C1/C2）
+
+| 约束 | 说明 |
+|------|------|
+| C1 5 秒内 | `onStartCommand` 首行必须调 `startForeground`，否则系统抛异常杀服务 |
+| C2 类型匹配 | 运行时 `foregroundServiceType` 必须是清单声明的子集（清单声明了 microphone\|mediaProjection） |
+
+### 关键参数
+
+| 参数 | 值 | 通俗解释 |
+|------|-----|---------|
+| 采样率 | 44100 Hz | 统一格式 |
+| 声道 | 单声道 | 降混到 mono |
+| 帧长 | 1024 样本 | 每次读取 |
+| 编码 | PCM_FLOAT（首选）/ PCM_16BIT（降级） | D13 |
+
+## 十二、开发约定
 
 - **TDD**：`core-dsp` 纯逻辑先写测试再写实现（红-绿-重构）。
 - **提交规范**：Conventional Commits，如 `feat(dsp): add pitch-to-note converter`。

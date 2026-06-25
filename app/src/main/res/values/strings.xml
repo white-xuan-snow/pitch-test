@@ -2,5 +2,9 @@
 <resources>
     <string name="app_name">音高测试</string>
     <string name="btn_select_file">选文件</string>
-    <string name="status_hint">请选择音频文件</string>
+    <string name="btn_mic">麦克风</string>
+    <string name="status_hint">请选择音频源</string>
+    <string name="notif_channel">音高采集</string>
+    <string name="notif_title_mic">正在采集麦克风</string>
+    <string name="notif_text_mic">点击返回音高测试</string>
 </resources>
