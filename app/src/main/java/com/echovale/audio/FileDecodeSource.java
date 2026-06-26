@@ -1,9 +1,7 @@
 package com.echovale.audio;
 
 import android.content.Context;
-import android.media.AudioAttributes;
 import android.media.AudioFormat;
-import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
@@ -21,15 +19,14 @@ import java.nio.ByteOrder;
 import java.util.function.Consumer;
 
 /**
- * 文件解码音频源（决策 D2 文件源 / D7 出声 / D21 默认静音）。
+ * 文件解码音频源（v3：去掉实时 AudioTrack，改为全量解码后回调）。
  *
  * <p>用 {@link MediaExtractor} + {@link MediaCodec} 同步流式解码音频文件，
  * 输出 PCM（16BIT 或 FLOAT）→ {@link PcmConverters} 转 float → {@link LinearResampler}
  * 统一到 44100Hz → 攒满 1024 样本一帧推给 sink。
  *
- * <p>同时把 PCM16 写入 {@link AudioTrack} 播放（默认静音 volume=0），
- * AudioTrack.write 的阻塞把解码节流到实时速度——保证卷帘"跟着音乐走"实时滚动。
- * 可通过 {@link #setVolume(float)} 随时开启声音。
+ * <p>v3 改动：删除 AudioTrack 实时播放（不再阻塞节流），解码以最快速度完成。
+ * 解码正常结束后触发 {@link #onComplete} 回调，供 Activity 切换到播放模式。
  */
 public class FileDecodeSource implements AudioSource {
 
@@ -42,8 +39,8 @@ public class FileDecodeSource implements AudioSource {
     private final Uri uri;
     private volatile boolean running = false;
     private Thread decodeThread;
-    private volatile AudioTrack track;   // volatile：stop() 在 UI 线程读，decode 线程写
     private Consumer<String> onError;
+    private Runnable onComplete;
 
     public FileDecodeSource(Context context, Uri uri) {
         this.context = context.getApplicationContext();
@@ -55,12 +52,9 @@ public class FileDecodeSource implements AudioSource {
         this.onError = onError;
     }
 
-    /** 设置播放音量（0=静音，1=满音量），决策 D21。 */
-    public void setVolume(float vol) {
-        AudioTrack t = track;
-        if (t != null) {
-            t.setVolume(vol);
-        }
+    /** 设置解码完成回调（在解码线程触发，调用方应切到主线程）。 */
+    public void setOnComplete(Runnable cb) {
+        this.onComplete = cb;
     }
 
     @Override
@@ -76,11 +70,6 @@ public class FileDecodeSource implements AudioSource {
         if (decodeThread != null) {
             decodeThread.interrupt();
         }
-        // 停止 AudioTrack 播放以解除 write() 阻塞
-        AudioTrack t = track;
-        if (t != null) {
-            try { t.stop(); } catch (IllegalStateException ignored) { }
-        }
     }
 
     @Override
@@ -93,6 +82,7 @@ public class FileDecodeSource implements AudioSource {
     private void decodeLoop(Consumer<float[]> sink) {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
+        boolean completed = false;
         try {
             extractor.setDataSource(context, uri, null);
 
@@ -152,7 +142,6 @@ public class FileDecodeSource implements AudioSource {
                         pcmEnc = f.getInteger(MediaFormat.KEY_PCM_ENCODING);
                     }
                     resampler = new LinearResampler(sampleRate, TARGET_RATE);
-                    ensureAudioTrack();
                     Log.i(TAG, "输出格式: " + sampleRate + "Hz " + channels + "ch enc=" + pcmEnc);
                 } else if (outIdx >= 0) {
                     if (resampler != null && info.size > 0) {
@@ -176,12 +165,6 @@ public class FileDecodeSource implements AudioSource {
                                 accumPos = 0;
                             }
                         }
-                        // 出声（D21：默认静音，write 阻塞节流到实时）
-                        if (running && resCount > 0 && track != null) {
-                            byte[] pcmOut = new byte[resCount * 2];
-                            PcmConverters.floatToPcm16(resampled, 0, resCount, pcmOut);
-                            track.write(pcmOut, 0, pcmOut.length);
-                        }
                     }
                     codec.releaseOutputBuffer(outIdx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -189,13 +172,17 @@ public class FileDecodeSource implements AudioSource {
                     }
                 }
             }
+            completed = sawOutputEos;
         } catch (IOException | IllegalStateException e) {
             Log.e(TAG, "解码失败", e);
             fail("解码失败: " + e.getMessage());
         } finally {
             releaseCodecQuietly(codec);
             releaseExtractorQuietly(extractor);
-            releaseTrackQuietly();
+        }
+        // 解码正常结束（非异常退出）→ 触发完成回调
+        if (completed && onComplete != null) {
+            onComplete.run();
         }
     }
 
@@ -242,35 +229,6 @@ public class FileDecodeSource implements AudioSource {
         return -1;
     }
 
-    /** 创建 AudioTrack（44100/mono/PCM_16BIT，默认静音）。 */
-    private void ensureAudioTrack() {
-        if (track != null) return;
-        try {
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build();
-            AudioFormat fmt = new AudioFormat.Builder()
-                    .setSampleRate(TARGET_RATE)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build();
-            int minBuf = AudioTrack.getMinBufferSize(TARGET_RATE,
-                    AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            track = new AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(fmt)
-                    .setBufferSizeInBytes(Math.max(minBuf, 4096))
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build();
-            track.setVolume(0f);  // D21: 默认静音
-            track.play();
-        } catch (Exception e) {
-            Log.w(TAG, "AudioTrack 创建失败，将不播放声音", e);
-            track = null;
-        }
-    }
-
     private void fail(String msg) {
         Log.e(TAG, msg);
         if (onError != null) {
@@ -288,15 +246,6 @@ public class FileDecodeSource implements AudioSource {
     private void releaseExtractorQuietly(MediaExtractor ex) {
         if (ex != null) {
             try { ex.release(); } catch (Exception ignored) { }
-        }
-    }
-
-    private void releaseTrackQuietly() {
-        AudioTrack t = track;
-        if (t != null) {
-            try { t.stop(); } catch (Exception ignored) { }
-            try { t.release(); } catch (Exception ignored) { }
-            track = null;
         }
     }
 }

@@ -59,8 +59,9 @@
         app:layout_constraintEnd_toEndOf="parent" />
 
     <!-- 底部按钮栏：源按钮 + 设置 -->
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/btnFile"
+        style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_select_file"
@@ -71,8 +72,9 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintHorizontal_chainStyle="packed" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/btnMic"
+        style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_mic"
@@ -82,8 +84,9 @@
         app:layout_constraintEnd_toStartOf="@+id/btnSys"
         app:layout_constraintStart_toEndOf="@+id/btnFile" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/btnSys"
+        style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_system"
@@ -93,8 +96,9 @@
         app:layout_constraintEnd_toStartOf="@+id/btnSettings"
         app:layout_constraintStart_toEndOf="@+id/btnMic" />
 
-    <Button
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/btnSettings"
+        style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/btn_settings"

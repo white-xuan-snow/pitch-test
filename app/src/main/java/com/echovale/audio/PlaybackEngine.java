@@ -39,6 +39,7 @@ public class PlaybackEngine {
     private long startPosMs = 0;
     private long durationMs = 0;
     private int eventIndex = 0;
+    private final long firstEventTs;
 
     /**
      * 构造回放引擎。
@@ -54,18 +55,22 @@ public class PlaybackEngine {
         this.pitchSink = pitchSink;
         this.track = createAudioTrack();
         this.durationMs = calculateDuration();
+        this.firstEventTs = (events != null && !events.isEmpty())
+                ? events.get(0).getTimeMs() : 0L;
     }
 
     /** 从指定时间点开始播放。 */
     public void play(long fromMs) {
         if (track == null) return;
         startPosMs = Math.max(0, Math.min(fromMs, durationMs));
+        try {
+            if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+            track.flush();
+            track.play();
+        } catch (Exception ignored) { }
         eventIndex = findEventIndex(startPosMs);
         playing = true;
         running = true;
-        if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
-            track.play();
-        }
         playThread = new Thread(this::playLoop, "PlaybackEngine");
         playThread.start();
     }
@@ -96,10 +101,30 @@ public class PlaybackEngine {
         return durationMs;
     }
 
-    /** 获取当前播放位置（毫秒）。 */
+    /** 获取当前播放位置（毫秒，0 起始）。 */
     public long getPositionMs() {
         if (track == null) return 0;
         return startPosMs + track.getPlaybackHeadPosition() * 1000L / SAMPLE_RATE;
+    }
+
+    /** 是否正在播放。 */
+    public boolean isPlaying() {
+        return playing;
+    }
+
+    /** 跳到指定位置（0 起始 ms）；若正在播放则从新位置继续。 */
+    public void seekTo(long ms) {
+        boolean wasPlaying = playing;
+        running = false;
+        if (playThread != null) playThread.interrupt();
+        if (track != null) {
+            try { track.pause(); track.flush(); } catch (Exception ignored) { }
+        }
+        startPosMs = Math.max(0, Math.min(ms, durationMs));
+        eventIndex = findEventIndex(startPosMs);
+        if (wasPlaying) {
+            play(startPosMs);
+        }
     }
 
     // ---- 内部实现 ----
@@ -123,16 +148,15 @@ public class PlaybackEngine {
                 // 播放音频
                 track.write(pcm16Buf, 0, n);
 
-                // 计算当前时间戳
-                int samples = n / 2;
+                // 计算当前时间戳（flush 后 head 从 0 起涨）
                 currentMs = startPosMs
-                        + (track.getPlaybackHeadPosition() - getStartHeadPos()) * 1000L / SAMPLE_RATE;
+                        + track.getPlaybackHeadPosition() * 1000L / SAMPLE_RATE;
 
-                // 推送对应时间段的 PitchEvent
+                // 推送对应时间段的 PitchEvent（时间戳归零比较）
                 while (eventIndex < events.size()
-                        && events.get(eventIndex).getTimeMs() <= currentMs) {
+                        && events.get(eventIndex).getTimeMs() - firstEventTs <= currentMs) {
                     PitchEvent ev = events.get(eventIndex);
-                    if (ev.getTimeMs() >= startPosMs) {
+                    if (ev.getTimeMs() - firstEventTs >= startPosMs) {
                         pitchSink.accept(ev);
                     }
                     eventIndex++;
@@ -147,14 +171,10 @@ public class PlaybackEngine {
         }
     }
 
-    private int getStartHeadPos() {
-        return (int) (startPosMs * SAMPLE_RATE / 1000);
-    }
-
-    /** 找到第一个时间戳 >= fromMs 的事件索引。 */
+    /** 找到第一个归零后时间戳 >= fromMs 的事件索引。 */
     private int findEventIndex(long fromMs) {
         for (int i = 0; i < events.size(); i++) {
-            if (events.get(i).getTimeMs() >= fromMs) {
+            if (events.get(i).getTimeMs() - firstEventTs >= fromMs) {
                 return i;
             }
         }

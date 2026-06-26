@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.util.AttributeSet;
+import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -57,19 +58,32 @@ public class TimelineBar extends View {
         playBtnRadius = 24f;
         textMargin = 80f;
 
-        trackPaint.setColor(0xFF262D38);
+        // 从 M3 主题解析颜色
+        TypedValue tv = new TypedValue();
+
+        // track 颜色 = colorSurfaceVariant
+        context.getTheme().resolveAttribute(
+                com.google.android.material.R.attr.colorSurfaceVariant, tv, true);
+        int trackColor = tv.resourceId != 0 ? context.getColor(tv.resourceId) : 0xFF262D38;
+        trackPaint.setColor(trackColor);
         trackPaint.setStyle(Paint.Style.FILL);
 
-        progressPaint.setColor(0xFF38E1C3);
+        // progress/handle/playBtn 颜色 = colorPrimary
+        context.getTheme().resolveAttribute(
+                android.R.attr.colorPrimary, tv, true);
+        int primaryColor = tv.resourceId != 0 ? context.getColor(tv.resourceId) : 0xFF38E1C3;
+        progressPaint.setColor(primaryColor);
         progressPaint.setStyle(Paint.Style.FILL);
-
-        handlePaint.setColor(0xFF38E1C3);
+        handlePaint.setColor(primaryColor);
         handlePaint.setStyle(Paint.Style.FILL);
-
-        playBtnPaint.setColor(0xFF38E1C3);
+        playBtnPaint.setColor(primaryColor);
         playBtnPaint.setStyle(Paint.Style.FILL);
 
-        textPaint.setColor(0xFF8B949E);
+        // text 颜色 = colorOnSurfaceVariant
+        context.getTheme().resolveAttribute(
+                com.google.android.material.R.attr.colorOnSurfaceVariant, tv, true);
+        int textColor = tv.resourceId != 0 ? context.getColor(tv.resourceId) : 0xFF8B949E;
+        textPaint.setColor(textColor);
         textPaint.setTextSize(28f);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }

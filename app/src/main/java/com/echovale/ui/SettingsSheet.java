@@ -12,7 +12,7 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.appcompat.app.AlertDialog;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import androidx.fragment.app.DialogFragment;
 
 import com.echovale.settings.AppSettings;
@@ -202,7 +202,7 @@ public class SettingsSheet extends DialogFragment {
         layout.addView(sbKeyH);
 
         root.addView(layout);
-        return new AlertDialog.Builder(requireContext())
+        return new MaterialAlertDialogBuilder(requireContext())
                 .setTitle("设置")
                 .setView(root)
                 .setPositiveButton("完成", null)

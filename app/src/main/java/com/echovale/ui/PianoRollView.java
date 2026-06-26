@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.SystemClock;
 import android.util.AttributeSet;
@@ -70,6 +71,14 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private final Paint curvePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint playheadPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 钢琴键盘画笔
+    private final Paint keyWhitePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyBlackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 交点标签画笔
+    private final Paint labelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint labelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path curvePath = new Path();
 
     // ---- 状态 ----
@@ -86,6 +95,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private volatile float scrollY = 0f;   // 纵向偏移（像素，正值=向下拖看更高音）
     private volatile boolean playbackMode = false;  // true=可拖动历史，false=跟随实时
     private volatile long sessionStartMs = 0;  // 会话起始时间（用于计算时间偏移）
+    private volatile long playbackPositionMs = 0;  // 播放头位置（0 起始，由轮询更新）
+    private volatile int highlightMidi = -1;  // 当前高亮琴键 MIDI 音符号
 
     // ---- 音名表 ----
     private static final String[] NOTE_NAMES = {
@@ -144,6 +155,24 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         glowPaint.setColor(colorAccentAmber);
         glowPaint.setStyle(Paint.Style.FILL);
         glowPaint.setAlpha(40);
+
+        // 钢琴键盘画笔
+        keyWhitePaint.setColor(context.getColor(R.color.key_white));
+        keyWhitePaint.setStyle(Paint.Style.FILL);
+        keyBlackPaint.setColor(context.getColor(R.color.key_black));
+        keyBlackPaint.setStyle(Paint.Style.FILL);
+        keyHighlightPaint.setColor(colorAccentAmber);
+        keyHighlightPaint.setStyle(Paint.Style.FILL);
+        keyBorderPaint.setColor(colorGridLine);
+        keyBorderPaint.setStyle(Paint.Style.STROKE);
+        keyBorderPaint.setStrokeWidth(1f);
+
+        // 交点标签画笔
+        labelBgPaint.setColor(colorBgSurface);
+        labelBgPaint.setStyle(Paint.Style.FILL);
+        labelTextPaint.setColor(context.getColor(R.color.text_primary));
+        labelTextPaint.setTextSize(textSize);
+        labelTextPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
 
         // 缩放手势
         scaleDetector = new ScaleGestureDetector(context,
@@ -208,16 +237,34 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         }
     }
 
+    /** 设置播放头位置（ms，0 起始），由 Activity 50ms 轮询调用。 */
+    public void setPlaybackPositionMs(long ms) {
+        this.playbackPositionMs = ms;
+    }
+
+    /** 重置横向拖动偏移（切到播放头位置时调用）。 */
+    public void resetScrollX() {
+        scrollX = 0;
+    }
+
+    /** 设置当前高亮琴键（-1 表示无高亮）。 */
+    public void setHighlightMidi(int midi) {
+        this.highlightMidi = midi;
+    }
+
     /** 设置滚动速度（px/s）。 */
     public void setScrollSpeed(float pxPerSec) {
         this.pxPerSec = pxPerSec;
     }
 
-    /** 获取当前查看位置的时间戳（ms），供 TimelineBar 使用。 */
+    /** 获取播放头所指时间（ms，0 起始）。 */
     public long getViewPositionMs() {
+        long scrolled = (long) (scrollX / pxPerSec * 1000);
+        if (playbackMode) {
+            return Math.max(0, playbackPositionMs - scrolled);
+        }
         if (allEvents.isEmpty()) return 0;
         long latest = allEvents.get(allEvents.size() - 1).getTimeMs();
-        long scrolled = (long) (scrollX / pxPerSec * 1000);
         return Math.max(0, latest - scrolled);
     }
 
@@ -332,11 +379,29 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             int midi = hi - i; // 高音在顶部
             float y = yOffset + i * keyHeight;
             if (y + keyHeight < 0 || y > h) continue; // 裁剪不可见行
+            // 行背景（整宽，作为卷帘底色）
             c.drawRect(0, y, w, y + keyHeight, isBlackKey(midi) ? rowBlackPaint : rowWhitePaint);
-            // 标签
-            String name = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
-            float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
-            c.drawText(name, labelWidth - 8f, textY, labelPaint);
+            // 左侧钢琴键条
+            if (isBlackKey(midi)) {
+                // 黑键：60% 宽，右对齐
+                c.drawRect(labelWidth * 0.4f, y, labelWidth, y + keyHeight, keyBlackPaint);
+            } else {
+                // 白键：全宽
+                c.drawRect(0, y, labelWidth, y + keyHeight, keyWhitePaint);
+            }
+            // 当前音高琴键高亮
+            if (midi == highlightMidi) {
+                keyHighlightPaint.setAlpha(80);
+                c.drawRect(0, y, labelWidth, y + keyHeight, keyHighlightPaint);
+            }
+            // 键条边框
+            c.drawRect(0, y, labelWidth, y + keyHeight, keyBorderPaint);
+            // C 键标注八度文字
+            if (midi % 12 == 0) {
+                String name = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+                float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
+                c.drawText(name, labelWidth - 8f, textY, labelPaint);
+            }
         }
 
         // 3. 横向行间线
@@ -350,11 +415,15 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         float playheadX = w - playheadInset;
 
         // 5. 纵向时间网格（每 1s 一条）
-        long latestMs;
-        synchronized (allEvents) {
-            latestMs = allEvents.isEmpty() ? 0 : allEvents.get(allEvents.size() - 1).getTimeMs();
+        long referenceMs;
+        if (playbackMode) {
+            referenceMs = Math.max(0, playbackPositionMs - (long)(scrollX / pxPerMs));
+        } else {
+            synchronized (allEvents) {
+                referenceMs = allEvents.isEmpty() ? 0 : allEvents.get(allEvents.size() - 1).getTimeMs();
+            }
         }
-        long viewLatestMs = playbackMode ? latestMs - (long)(scrollX / pxPerMs) : latestMs;
+        long viewLatestMs = referenceMs;
         for (long dt = 0; dt <= 30000; dt += 1000) {
             float x = playheadX - dt * pxPerMs;
             if (x >= labelWidth) {
@@ -368,6 +437,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         // 7. 游标（固定右侧）
         c.drawRect(playheadX - 8f, 0, playheadX + 8f, h, glowPaint);     // 辉光
         c.drawRect(playheadX - 1f, 0, playheadX + 1f, h, playheadPaint); // 主线
+
+        // 8. 播放头交点音高标签
+        drawIntersectionLabel(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs);
     }
 
     /** 绘制音高曲线：相邻 voiced 点直线连接，未发声段断开。 */
@@ -434,6 +506,48 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             curvePaint.setAlpha(255);
             c.drawPath(curvePath, curvePaint);
         }
+    }
+
+    /** 在播放头与曲线交点处绘制音高标签。 */
+    private void drawIntersectionLabel(Canvas c, float playheadX, float yOffset,
+            float keyHeight, int lo, int hi, float pxPerMs, long referenceMs) {
+        List<PitchEvent> snap;
+        synchronized (allEvents) {
+            snap = new ArrayList<>(allEvents);
+        }
+        PitchEvent closest = null;
+        float minDist = Float.MAX_VALUE;
+        for (PitchEvent ev : snap) {
+            if (!ev.isVoiced()) continue;
+            float x = playheadX - (referenceMs - ev.getTimeMs()) * pxPerMs;
+            float d = Math.abs(x - playheadX);
+            if (d < minDist) {
+                minDist = d;
+                closest = ev;
+            }
+        }
+        if (closest == null) {
+            highlightMidi = -1;
+            return;
+        }
+        highlightMidi = closest.getMidi();  // 同步键盘高亮
+
+        float midiFloat = closest.getMidi() + (float) closest.getCents() / 100f;
+        int rowIdx = hi - (int) midiFloat;
+        float fracY = 1f - (midiFloat - (int) midiFloat);
+        float y = yOffset + (rowIdx + fracY) * keyHeight;
+
+        String text = closest.getNoteName() + " "
+                + String.format("%.0f", closest.getFrequency()) + "Hz";
+        float textW = labelTextPaint.measureText(text);
+        float pad = 6f * getResources().getDisplayMetrics().density;
+        RectF bg = new RectF(
+                playheadX + 12f, y - textSize - pad,
+                playheadX + 12f + textW + pad * 2, y + pad);
+        c.drawRoundRect(bg, barCorner, barCorner, labelBgPaint);
+        c.drawText(text, bg.left + pad,
+                y - pad / 2f - (labelTextPaint.ascent() + labelTextPaint.descent()) / 2f,
+                labelTextPaint);
     }
 
     // ==================== 触摸 ====================

@@ -27,6 +27,6 @@ include ':app'
 // 注意：beforeProject 闭包需用显式参数 p，否则属性会错误地解析到 Settings 对象。
 gradle.beforeProject { p ->
     if (p.path == ':app') {
-        p.buildDir = p.file("C:/Users/30531/echovale-build-v2/${p.name}")
+        p.buildDir = p.file("C:/Users/30531/echovale-build-v3/${p.name}")
     }
 }

@@ -356,27 +356,48 @@ AlertDialog + SeekBar 统一管控所有可调变量。
 - **提交规范**：Conventional Commits，如 `feat(dsp): add pitch-to-note converter`。
 - **改文件**：对已有文件只做精准修改，不重写整文件。
 
-## 二十、v3 重构（进行中）
+## 二十、v3 重构（已完成）
 
-v2 产物存在三大不可用问题，v3 通过 12 个提交修复：
+v2 产物存在三大不可用问题，v3 通过 11 个提交全部修复并新增 UI 功能。
 
 ### 修复的 Bug
 
-1. **文件源无法进入播放**：`FileDecodeSource` 有自己的 `AudioTrack` 实时阻塞解码，缓存写入从未完成。v3 删除 AudioTrack，新增 `onComplete` 回调，文件导入后全量解码 → 自动进入播放模式。
-2. **麦克风/系统回放损坏**：事件时间戳用 wall-clock 绝对值（如 12345678ms），`PlaybackEngine` 从 0 计算音频位置，永远不匹配。v3 在 PlaybackEngine 构造时归零事件时间戳（减首事件时间戳）。
-3. **PianoRollView 渲染不同步**：播放模式下用 `allEvents` 最后时间戳渲染，不跟音频位置同步。v3 新增 `playbackPositionMs` 字段，由 50ms 轮询更新。
+1. **文件源无法进入播放**：`FileDecodeSource` 有自己的 `AudioTrack` 实时阻塞解码，缓存写入从未完成。v3 删除 AudioTrack，新增 `onComplete` 回调（用 `completed` flag 确保只在自然 EOS 时触发），文件导入后全量解码 → 自动进入播放模式。同时用 `AtomicLong` 样本计数生成 0 起始音频时钟（替代 `SystemClock::elapsedRealtime`），解决解码远超实时导致时间戳不匹配的问题。包装 `FileDecodeSource` 为匿名 `AudioSource`，每帧先写 `audioCache` 再过滤送管线。
+2. **麦克风/系统回放损坏**：事件时间戳用 wall-clock 绝对值（如 12345678ms），`PlaybackEngine` 从 0 计算音频位置，永远不匹配。v3 采用 **Hybrid 归零模型**：PlaybackEngine 持有 `firstEventTs = events.get(0).getTimeMs()`，`playLoop()` 比较改为 `event.getTimeMs() - firstEventTs <= currentMs`；pianoRoll 在 `enterPlaybackMode()` 时将事件归一化为 0 起始副本。`play()`/`seekTo()` 时 `track.flush()` 把 head 归零，统一用 `currentMs = startPosMs + head*1000/SR`。播放期 pitchSink 只更新 tvStatus + setHighlightMidi，不再重复 onPitchEvent。
+3. **PianoRollView 渲染不同步**：播放模式下用 `allEvents` 最后时间戳渲染，不跟音频位置同步。v3 新增 `playbackPositionMs` 字段，由 `Handler.postDelayed` 50ms 轮询 `playbackEngine.getPositionMs()` 更新。`renderFrame()` 播放模式用 `playbackPositionMs - scrollX/pxPerMs` 作为渲染基准。`getViewPositionMs()` 播放模式返回 `playbackPositionMs - scrolled`（播放头所指时间），点播放从此处回放。
 
 ### 新增功能
 
-1. **Material Design**：主题迁移到 Material 3，按钮/设置面板用 M3 组件。
-2. **左侧钢琴键盘**：白键全宽 + 黑键 60% 宽右对齐，当前音高琴键高亮。
-3. **交点音高标签**：播放头与曲线交点处显示音高文字（如"A4 440Hz"）。
-4. **点击定位播放**：拖动到历史位置 → 点播放 → 从该位置回放。
+1. **Material Design 3**：主题从 `Theme.MaterialComponents` 迁移到 `Theme.Material3.Dark.NoActionBar`，按钮改为 `MaterialButton`（TonalButton 样式），设置面板改为 `MaterialAlertDialogBuilder`，TimelineBar 颜色从 M3 主题属性解析。
+2. **左侧钢琴键盘**：白键全宽 + 黑键 60% 宽右对齐，当前音高琴键高亮（`highlightMidi`，amber alpha=80）。C 键保留八度文字标注。键盘随 `scrollY` 同步滚动。
+3. **交点音高标签**：播放头与曲线交点处显示圆角背景 + 音高文字（如"A4 440Hz"），同时设置 `highlightMidi` 高亮对应琴键。`drawIntersectionLabel()` 遍历 allEvents 找 x 最接近 playheadX 的 voiced 事件。
+4. **点击定位播放**：拖动到历史位置（定位轴固定不动）→ 点播放 → `startPlaybackAt(getViewPositionMs())` → 从该位置回放。`onSeek` 回调接 `playbackEngine.seekTo()` + `pianoRoll.setPlaybackPositionMs()` + `resetScrollX()`。
+
+### 架构决策
+
+| 决策 | 选择 | 理由 |
+|------|------|------|
+| 文件解码时钟 | AtomicLong 样本计数 | 解码远超实时，wall-clock 无法用于回放同步 |
+| 事件时间戳归零 | Hybrid 模型 | PlaybackEngine 持绝对+firstEventTs，pianoRoll 灌归一化副本，零换算 |
+| 播放头基线 | track.flush() 归零 | seek 后也能正确计算位置 |
+| 播放期事件灌入 | enterPlaybackMode 全量灌一次 | 避免 v2 重复灌入 bug |
+| 播放位置同步 | Handler.postDelayed 50ms | 20fps 足够流畅 |
+| 键盘渲染位置 | 复用 PianoRollView 左侧 labelWidth | 自动同步 scrollY |
 
 ### 新增参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| 键盘宽度 | 64dp | 左侧钢琴键条宽度 |
-| 交点标签字号 | 14sp | 播放头音高文字大小 |
+| firstEventTs | 事件首时间戳 | PlaybackEngine 时间戳归零基准 |
+| playbackPositionMs | 0 | 播放头位置（0 起始，50ms 轮询更新） |
 | 播放位置轮询间隔 | 50ms | Handler.postDelayed 更新频率 |
+| highlightMidi | -1 | 当前高亮琴键 MIDI 音符号 |
+| 键盘宽度 | labelWidth (56dp) | 左侧钢琴键条宽度 |
+| 交点标签字号 | text_caption (14sp) | 播放头音高文字大小 |
+| 交点标签圆角 | barCorner (4dp) | 播放头音高背景圆角 |
+
+### 已知限制
+
+- **文件解码时钟丢帧**：`AtomicLong` 计数按每次检测 +1024 样本递增，若 `PcmFrameQueue(64)` 满丢帧，事件时间戳会略前于实际音频位置。队列容量 64≈1.5s 缓冲，丢帧概率低。
+- **seek 后非无缝续播**：`seekTo()` → `play(startPosMs)` 会 flush+重开 FileInputStream，有轻微音频断点。这是"从位置回放"语义，非"暂停续播"。
+- **M3 Slider 降级**：设置面板仍用 SeekBar（离线 M3 Slider 需额外验证），v2 已有降级经验。
