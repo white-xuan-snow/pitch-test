@@ -9,4 +9,5 @@
 .cxx
 local.properties
 /core-dsp/build/
+/core-dsp/bin/
 /app/build/

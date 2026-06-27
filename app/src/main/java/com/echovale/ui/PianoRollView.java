@@ -27,6 +27,7 @@ import java.util.function.LongSupplier;
 
 import com.echovale.R;
 import com.echovale.dsp.register.PitchEvent;
+import com.echovale.dsp.register.Register;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -140,6 +141,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private volatile long durationMs = 0;  // 音频总时长（用于播放模式拖动边界钳制）
     private volatile int highlightMidi = -1;  // 播放跟踪高亮（青色，跟随曲线交点）
     private volatile int sustainedHighlightMidi = -1;  // 手动按键持续高亮（琥珀色，直到按其他键）
+    private volatile boolean registerDisplayEnabled = true;  // 交点标签是否显示声区名（v6 Task 12）
 
     // ---- 录制模式松手回正动画 ----
     private ValueAnimator scrollAnimator;
@@ -423,6 +425,11 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     /** 设置手动按键持续高亮（-1 表示无高亮，按其他键时更新）。 */
     public void setSustainedHighlight(int midi) {
         this.sustainedHighlightMidi = midi;
+    }
+
+    /** 设置交点标签是否显示声区名（v6 Task 12）。 */
+    public void setRegisterDisplayEnabled(boolean enabled) {
+        this.registerDisplayEnabled = enabled;
     }
 
     /** 设置缩放比例（0.5~2.0，影响行高）。 */
@@ -1006,6 +1013,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         curvePath.reset();
         boolean pathStarted = false;
         float prevX = 0, prevY = 0;
+        Register currentRegister = Register.NONE;  // 当前路径段的声区（用于按声区着色）
+        float currentAlpha = 1f;                    // 当前路径段末点的 alpha（按概率降透明度）
 
         List<PitchEvent> snapshot;
         synchronized (allEvents) {
@@ -1023,8 +1032,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             if (x < xMin || x > xMax) {
                 if (pathStarted) {
                     // 超出可视范围，绘制已有路径
-                    curvePaint.setColor(colorAccentCyan);
-                    curvePaint.setAlpha(255);
+                    int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
+                    curvePaint.setColor(color);
+                    curvePaint.setAlpha((int) (currentAlpha * 255));
                     c.drawPath(curvePath, curvePaint);
                     curvePath.reset();
                     pathStarted = false;
@@ -1035,8 +1045,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             if (!ev.isVoiced()) {
                 // 未发声：断开曲线
                 if (pathStarted) {
-                    curvePaint.setColor(colorAccentCyan);
-                    curvePaint.setAlpha(255);
+                    int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
+                    curvePaint.setColor(color);
+                    curvePaint.setAlpha((int) (currentAlpha * 255));
                     c.drawPath(curvePath, curvePaint);
                     curvePath.reset();
                     pathStarted = false;
@@ -1054,11 +1065,24 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             float prob = (float) ev.getProbability();
             float alpha = Math.min(1f, prob / 0.9f);
 
+            // 声区切换：刷新当前路径，避免单条 Path 内颜色突变
+            if (pathStarted && ev.getRegister() != currentRegister) {
+                int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
+                curvePaint.setColor(color);
+                curvePaint.setAlpha((int) (currentAlpha * 255));
+                c.drawPath(curvePath, curvePaint);
+                curvePath.reset();
+                pathStarted = false;
+            }
+
             if (!pathStarted) {
                 curvePath.moveTo(x, y);
                 pathStarted = true;
+                currentRegister = ev.getRegister();
+                currentAlpha = alpha;
             } else {
                 curvePath.lineTo(x, y);
+                currentAlpha = alpha;  // 更新段末点 alpha（单 Path 只能整体一个 alpha）
             }
             voicedCount++;
             prevX = x;
@@ -1066,8 +1090,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         }
 
         if (pathStarted) {
-            curvePaint.setColor(colorAccentCyan);
-            curvePaint.setAlpha(255);
+            int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
+            curvePaint.setColor(color);
+            curvePaint.setAlpha((int) (currentAlpha * 255));
             c.drawPath(curvePath, curvePaint);
         }
     }
@@ -1103,6 +1128,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
 
         String text = closest.getNoteName() + " "
                 + String.format("%.0f", closest.getFrequency()) + "Hz";
+        if (registerDisplayEnabled && closest.getRegister() != Register.NONE) {
+            text += " · " + closest.getRegister().getDisplayName();
+        }
         float textW = labelTextPaint.measureText(text);
         float pad = 6f * getResources().getDisplayMetrics().density;
         RectF bg = new RectF(

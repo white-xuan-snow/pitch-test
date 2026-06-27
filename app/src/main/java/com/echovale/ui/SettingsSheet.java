@@ -111,6 +111,22 @@ public class SettingsSheet extends DialogFragment {
         // === 平滑 ===
         layout.addView(sectionTitle("平滑"));
 
+        // 置信度门限（0.30~0.70，步进 0.05）：SeekBar 6~14，每个单位 = 0.05
+        final TextView tvConf = new TextView(requireContext());
+        tvConf.setText("置信度门限: " + String.format("%.2f", settings.getCrepeConfidenceThreshold()));
+        SeekBar sbConf = makeSeekBar(6, 14, Math.round(settings.getCrepeConfidenceThreshold() / 0.05f));
+        sbConf.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                float val = (v + 6) * 0.05f;  // makeSeekBar 以 min=6 为偏移，需加回
+                settings.setCrepeConfidenceThreshold(val);
+                tvConf.setText("置信度门限: " + String.format("%.2f", val));
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvConf);
+        layout.addView(sbConf);
+
         final TextView tvProb = new TextView(requireContext());
         tvProb.setText("概率门限: " + String.format("%.2f", settings.getProbThreshold()));
         SeekBar sbProb = makeSeekBar(50, 100, (int)(settings.getProbThreshold() * 100));
@@ -172,6 +188,12 @@ public class SettingsSheet extends DialogFragment {
 
         // === 显示 ===
         layout.addView(sectionTitle("显示"));
+
+        Switch swRegister = new Switch(requireContext());
+        swRegister.setText("声区显示");
+        swRegister.setChecked(settings.getRegisterDisplayEnabled());
+        swRegister.setOnCheckedChangeListener((b, checked) -> settings.setRegisterDisplayEnabled(checked));
+        layout.addView(swRegister);
 
         final TextView tvScroll = new TextView(requireContext());
         tvScroll.setText("滚动速度: " + (int) settings.getScrollSpeed() + "px/s");

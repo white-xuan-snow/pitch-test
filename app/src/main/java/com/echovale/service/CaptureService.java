@@ -19,16 +19,23 @@ import com.echovale.R;
 import com.echovale.audio.AudioCacheManager;
 import com.echovale.audio.MicrophoneSource;
 import com.echovale.audio.SystemAudioSource;
+import com.echovale.dsp.CrepePitchDetector;
+import com.echovale.dsp.PitchDetector;
 import com.echovale.dsp.filter.VoiceFilter;
 import com.echovale.dsp.pipeline.PitchPipeline;
-import com.echovale.dsp.register.NoOpClassifier;
+import com.echovale.dsp.register.RegisterClassifier;
 import com.echovale.dsp.register.PitchEvent;
+import com.echovale.dsp.smooth.ConfidenceFilter;
 import com.echovale.dsp.smooth.MedianPitchSmoother;
+import com.echovale.dsp.smooth.MinDurationFilter;
 import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
+import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
 import com.echovale.dsp.source.SourceKind;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.Consumer;
 
 /**
@@ -53,6 +60,9 @@ public class CaptureService extends Service {
 
     /** Activity 设置的人声过滤配置。 */
     public static volatile VoiceFilterConfig voiceFilterConfig;
+
+    /** Activity 设置的 CREPE 置信度门限（v6 Task 10/13），默认 0.4。 */
+    public static volatile float confidenceThreshold = 0.4f;
 
     /** 时间偏移 ms：定位后继续录制时，使新事件时间戳从截断点开始累加。 */
     public static volatile long startTimeOffsetMs = 0;
@@ -192,14 +202,30 @@ public class CaptureService extends Service {
         };
 
         final long startTimeMs = SystemClock.elapsedRealtime();
-        pipe = new PitchPipeline(
-                filteredSource,
-                new NoOpClassifier(),
-                s,
-                () -> SystemClock.elapsedRealtime() - startTimeMs + startTimeOffsetMs,
+        // v6 Task 10.3 平滑链顺序：ConfidenceFilter → MinDurationFilter → Median → Octave → OneEuro
+        float cThreshold = confidenceThreshold;
+        List<PitchSmoother> chain = Arrays.asList(
+                new ConfidenceFilter(cThreshold),
+                new MinDurationFilter(),
                 new MedianPitchSmoother(0.9, 5),
                 new OctaveConsistencyFilter(),
                 new OneEuroPitchSmoother(1.0, 0.05));
+        // v6 Task 10：注入 CREPE 检测器；模型不可用时回退 YIN（det=null）
+        CrepePitchDetector crepe = new CrepePitchDetector(this);
+        PitchDetector det;
+        if (crepe.isFallback()) {
+            crepe.close();
+            det = null;
+        } else {
+            det = crepe;
+        }
+        pipe = new PitchPipeline(
+                filteredSource,
+                chain,
+                new RegisterClassifier(),
+                s,
+                () -> SystemClock.elapsedRealtime() - startTimeMs + startTimeOffsetMs,
+                det);
         pipe.start();
         Log.i(TAG, "管线启动: " + kind);
     }

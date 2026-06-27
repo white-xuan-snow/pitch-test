@@ -29,6 +29,8 @@ public class AppSettings {
     public static final String KEY_KEY_HEIGHT = "key_height";
     public static final String KEY_SCALE = "scale";               // 行高缩放（0.5~2.0）
     public static final String KEY_FREEZE_DELAY_MS = "freeze_delay_ms";  // 拖动冻结延迟（0~3000ms）
+    public static final String KEY_CREPE_CONFIDENCE_THRESHOLD = "crepe_confidence_threshold";  // CREPE 置信度门限（0.3~0.7）
+    public static final String KEY_REGISTER_DISPLAY_ENABLED = "register_display_enabled";      // 声区显示开关
 
     // ---- 默认值 ----
     public static final int DEFAULT_MIDI_LO = 45;      // A2
@@ -44,6 +46,8 @@ public class AppSettings {
     public static final float DEFAULT_KEY_HEIGHT = 28f;
     public static final float DEFAULT_SCALE = 1.0f;
     public static final long DEFAULT_FREEZE_DELAY_MS = 1000L;
+    public static final float DEFAULT_CREPE_CONFIDENCE_THRESHOLD = 0.4f;   // v6 Task 13：CREPE 置信度门限默认值
+    public static final boolean DEFAULT_REGISTER_DISPLAY_ENABLED = true;   // v6 Task 13：声区显示默认开启
 
     public AppSettings(Context context) {
         prefs = context.getApplicationContext()
@@ -123,6 +127,15 @@ public class AppSettings {
         if (listener != null) listener.onSmoothingChanged();
     }
 
+    /** CREPE 置信度门限（0.3~0.7）：低于该概率的 voiced 检测会被 ConfidenceFilter 过滤为 unvoiced。 */
+    public float getCrepeConfidenceThreshold() {
+        return prefs.getFloat(KEY_CREPE_CONFIDENCE_THRESHOLD, DEFAULT_CREPE_CONFIDENCE_THRESHOLD);
+    }
+    public void setCrepeConfidenceThreshold(float v) {
+        prefs.edit().putFloat(KEY_CREPE_CONFIDENCE_THRESHOLD, v).apply();
+        if (listener != null) listener.onSmoothingChanged();
+    }
+
     // ---- 显示 ----
     public float getScrollSpeed() {
         return prefs.getFloat(KEY_SCROLL_SPEED, DEFAULT_SCROLL_SPEED);
@@ -152,6 +165,14 @@ public class AppSettings {
     }
     public void setFreezeDelayMs(long v) {
         prefs.edit().putLong(KEY_FREEZE_DELAY_MS, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+    /** 是否在卷帘上显示声区分类（v6 Task 12/13）。 */
+    public boolean getRegisterDisplayEnabled() {
+        return prefs.getBoolean(KEY_REGISTER_DISPLAY_ENABLED, DEFAULT_REGISTER_DISPLAY_ENABLED);
+    }
+    public void setRegisterDisplayEnabled(boolean v) {
+        prefs.edit().putBoolean(KEY_REGISTER_DISPLAY_ENABLED, v).apply();
         if (listener != null) listener.onDisplayChanged();
     }
 

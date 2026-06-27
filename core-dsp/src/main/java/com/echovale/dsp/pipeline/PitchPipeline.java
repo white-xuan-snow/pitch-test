@@ -1,15 +1,19 @@
 package com.echovale.dsp.pipeline;
 
 import be.tarsos.dsp.AudioDispatcher;
+import be.tarsos.dsp.AudioEvent;
+import be.tarsos.dsp.AudioProcessor;
 import be.tarsos.dsp.pitch.PitchDetectionHandler;
 import be.tarsos.dsp.pitch.PitchProcessor;
 import be.tarsos.dsp.pitch.Yin;
 import com.echovale.dsp.PitchDetection;
+import com.echovale.dsp.PitchDetector;
 import com.echovale.dsp.note.Note;
 import com.echovale.dsp.note.PitchToNoteConverter;
 import com.echovale.dsp.queue.PcmFrameQueue;
 import com.echovale.dsp.queue.PcmFrameQueueInputStream;
 import com.echovale.dsp.register.PitchEvent;
+import com.echovale.dsp.register.Register;
 import com.echovale.dsp.register.VoiceRegisterClassifier;
 import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
@@ -18,6 +22,7 @@ import com.echovale.dsp.source.SourceKind;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -47,6 +52,7 @@ public class PitchPipeline {
     private final VoiceRegisterClassifier classifier;
     private final Consumer<PitchEvent> sink;
     private final LongSupplier clock;
+    private final PitchDetector detector;   // nullable（v6 Task 9）：非 null 走自定义检测器，null 走 YIN
     private final PitchToNoteConverter converter = new PitchToNoteConverter();
 
     private PcmFrameQueue queue;
@@ -67,11 +73,31 @@ public class PitchPipeline {
                          VoiceRegisterClassifier classifier,
                          Consumer<PitchEvent> sink,
                          LongSupplier clock) {
+        this(source, chain, classifier, sink, clock, null);
+    }
+
+    /**
+     * v6 Task 9 双引擎构造：在主构造基础上注入可插拔 {@link PitchDetector}。
+     *
+     * <p>{@code detector != null} 时走自定义检测器路径（如 CREPE）：自定义 AudioProcessor
+     * 调用 {@code detector.acceptFrame} + {@code poll}；{@code detector == null} 时走原 YIN 路径。
+     * 由于本类在 core-dsp 纯 Java 模块，不能直接引用 app 模块的 CrepePitchDetector，
+     * 通过此接口由 app 注入。
+     *
+     * @param detector 可选音高检测器；null 表示使用 YIN 回退
+     */
+    public PitchPipeline(AudioSource source,
+                         List<PitchSmoother> chain,
+                         VoiceRegisterClassifier classifier,
+                         Consumer<PitchEvent> sink,
+                         LongSupplier clock,
+                         PitchDetector detector) {
         this.source = source;
         this.chain = chain;
         this.classifier = classifier;
         this.sink = sink;
         this.clock = clock;
+        this.detector = detector;
     }
 
     /** varargs 便捷重载（仍要求显式时钟，避免隐藏 wall-clock 依赖）。 */
@@ -83,7 +109,8 @@ public class PitchPipeline {
         this(source, Arrays.asList(chain), classifier, sink, clock);
     }
 
-    /** 启动管线：起源线程推送帧，起 dispatcher 线程检测 + 平滑 + 输出。 */
+    /** 启动管线：起源线程推送帧，起 dispatcher 线程检测 + 平滑 + 输出。
+     *  v6 Task 9：{@code detector != null} 走自定义检测器路径（如 CREPE），否则走 YIN。 */
     public void start() {
         queue = new PcmFrameQueue(QUEUE_CAPACITY);
         // 文件离线解码必须全量处理，用阻塞入队（不丢帧）；
@@ -100,36 +127,69 @@ public class PitchPipeline {
         PcmFrameQueueInputStream stream = new PcmFrameQueueInputStream(queue);
         dispatcher = new AudioDispatcher(stream, BUFFER_SIZE, OVERLAP);
 
-        PitchDetectionHandler handler = (result, event) -> {
-            long ts = clock.getAsLong();
-            float pitch = result.getPitch();
-            PitchDetection det = (result.isPitched()
-                    && !Float.isNaN(pitch) && pitch > 0)
-                    ? new PitchDetection(pitch, result.getProbability(), ts)
-                    : PitchDetection.unvoiced(ts);
-            for (PitchSmoother s : chain) {
-                det = s.process(det);
-            }
-            PitchEvent pe = det.isVoiced()
-                    ? toEvent(ts, det)
-                    : PitchEvent.unvoiced(ts);
-            classifier.classify(pe);
-            sink.accept(pe);
-        };
+        if (detector != null) {
+            // 自定义检测器路径（如 CREPE）：自定义 AudioProcessor 调用
+            // detector.acceptFrame + poll，再过平滑链与声区分类。
+            // buffer 可能为 2048 样本，CREPE 内部自行处理 >1024 的输入。
+            dispatcher.addAudioProcessor(new AudioProcessor() {
+                @Override
+                public boolean process(AudioEvent audioEvent) {
+                    float[] buffer = audioEvent.getFloatBuffer();
+                    detector.acceptFrame(buffer);
+                    long ts = clock.getAsLong();
+                    Optional<PitchDetection> result = detector.poll();
+                    PitchDetection det = result.orElse(PitchDetection.unvoiced(ts));
+                    for (PitchSmoother s : chain) {
+                        det = s.process(det);
+                    }
+                    PitchEvent pe = det.isVoiced()
+                            ? toEvent(ts, det)
+                            : PitchEvent.unvoiced(ts);
+                    classifier.acceptAudioFrame(buffer);
+                    pe = withRegister(pe, classifier.classify(pe));
+                    sink.accept(pe);
+                    return true;
+                }
 
-        PitchProcessor yinProcessor = new PitchProcessor(
-                PitchProcessor.PitchEstimationAlgorithm.YIN, SAMPLE_RATE, BUFFER_SIZE, handler);
-        // 设置 YIN 阈值为 0.15（减少误检，默认 0.1）
-        try {
-            Field detectorField = PitchProcessor.class.getDeclaredField("detector");
-            detectorField.setAccessible(true);
-            Yin yin = new Yin(SAMPLE_RATE, BUFFER_SIZE, 0.15);
-            detectorField.set(yinProcessor, yin);
-        } catch (Exception e) {
-            // 反射失败时兜底使用默认 YIN（threshold=0.1），不影响主流程
-            System.err.println("PitchPipeline: 无法设置 YIN 阈值，使用默认值 0.1");
+                @Override
+                public void processingFinished() {
+                    // 无需收尾
+                }
+            });
+        } else {
+            // YIN 路径（原逻辑，修复 SubTask 9.4：classifier.classify 返回值被丢弃的 bug）
+            PitchDetectionHandler handler = (result, event) -> {
+                long ts = clock.getAsLong();
+                float pitch = result.getPitch();
+                PitchDetection det = (result.isPitched()
+                        && !Float.isNaN(pitch) && pitch > 0)
+                        ? new PitchDetection(pitch, result.getProbability(), ts)
+                        : PitchDetection.unvoiced(ts);
+                for (PitchSmoother s : chain) {
+                    det = s.process(det);
+                }
+                PitchEvent pe = det.isVoiced()
+                        ? toEvent(ts, det)
+                        : PitchEvent.unvoiced(ts);
+                classifier.acceptAudioFrame(event.getFloatBuffer());
+                pe = withRegister(pe, classifier.classify(pe));
+                sink.accept(pe);
+            };
+
+            PitchProcessor yinProcessor = new PitchProcessor(
+                    PitchProcessor.PitchEstimationAlgorithm.YIN, SAMPLE_RATE, BUFFER_SIZE, handler);
+            // 设置 YIN 阈值为 0.15（减少误检，默认 0.1）
+            try {
+                Field detectorField = PitchProcessor.class.getDeclaredField("detector");
+                detectorField.setAccessible(true);
+                Yin yin = new Yin(SAMPLE_RATE, BUFFER_SIZE, 0.15);
+                detectorField.set(yinProcessor, yin);
+            } catch (Exception e) {
+                // 反射失败时兜底使用默认 YIN（threshold=0.1），不影响主流程
+                System.err.println("PitchPipeline: 无法设置 YIN 阈值，使用默认值 0.1");
+            }
+            dispatcher.addAudioProcessor(yinProcessor);
         }
-        dispatcher.addAudioProcessor(yinProcessor);
 
         dispatcherThread = new Thread(dispatcher::run, "PitchPipeline-Dispatcher");
         dispatcherThread.start();
@@ -138,6 +198,7 @@ public class PitchPipeline {
     /**
      * 停止管线：停源 → 关队列（使 read 返 -1，dispatcher 自然退出）→ 有界等待线程终止。
      * 若 2s 未终止则强制中断（兜底，正常不触发）。
+     * v6 Task 9：dispatcher 线程终止后再调用 detector.close()，避免使用中释放资源。
      */
     public void stop() {
         source.stop();
@@ -154,6 +215,9 @@ public class PitchPipeline {
                 System.err.println("PitchPipeline: dispatcher 未在 2s 内终止，强制中断");
                 dispatcherThread.interrupt();
             }
+        }
+        if (detector != null) {
+            detector.close();
         }
     }
 
@@ -175,5 +239,12 @@ public class PitchPipeline {
         Note note = converter.convert(det.getFrequency());
         return new PitchEvent(ts, det.getFrequency(), note.getMidi(),
                 note.getName(), note.getCents(), det.getProbability(), true);
+    }
+
+    /** 用分类器返回的 register 构造新的 PitchEvent（SubTask 9.4：不可变值对象回写）。
+     *  原 L116 直接 {@code classifier.classify(pe)} 丢弃返回值，导致事件 register 恒为 NONE。 */
+    private PitchEvent withRegister(PitchEvent pe, Register register) {
+        return new PitchEvent(pe.getTimeMs(), pe.getFrequency(), pe.getMidi(),
+                pe.getNoteName(), pe.getCents(), pe.getProbability(), pe.isVoiced(), register);
     }
 }

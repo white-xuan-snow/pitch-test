@@ -33,6 +33,11 @@ android {
             minifyEnabled false
         }
     }
+
+    // 防止 tflite 模型文件在打包时被压缩（压缩会导致 mmap 失效、加载变慢）
+    aaptOptions {
+        noCompress "tflite"
+    }
 }
 
 dependencies {
@@ -40,6 +45,9 @@ dependencies {
     implementation project(':core-dsp')
     // TarsosDSP core：YIN 音高检测（仅 core，勿引 jvm）
     implementation 'be.tarsos.dsp:core:2.5'
+
+    // TensorFlow Lite：CREPE 神经网络音高引擎推理
+    implementation 'org.tensorflow:tensorflow-lite:2.14.0'
 
     // 使用本机已缓存的 AndroidX 版本，减少下载
     implementation 'androidx.appcompat:appcompat:1.7.1'

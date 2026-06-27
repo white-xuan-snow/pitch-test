@@ -280,6 +280,22 @@ TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
 4. MainActivity `applySettingsToPianoRoll()` 新增 `setScale()` + `setFreezeDelayMs()` 调用
 5. 设置变更通过 `onDisplayChanged` 回调即时生效
 
+### Bug 28：YIN 音高检测精度不足
+**现象**：YIN 算法对噪声/弱信号/泛音敏感，产生跳变和八度错误。
+**修复**：新增 CREPE tiny 模型（TFLite）作为可选检测引擎。CREPE 是基于深度学习的音高检测模型，对噪声鲁棒性更强。PitchPipeline 通过 PitchDetector 接口支持双引擎，CREPE 初始化失败时自动回退 YIN。
+
+### Bug 29：低置信度检测污染曲线
+**现象**：检测器对静音段或弱信号输出低置信度 voiced 检测，导致曲线出现伪影。
+**修复**：新增 ConfidenceFilter（PitchSmoother 实现），probability < 0.4 的 voiced 检测转为 unvoiced。门限可在设置面板调整（0.3-0.7）。
+
+### Bug 30：短时噪声产生曲线割裂
+**现象**：1-2 帧的瞬时噪声被检测为 voiced，导致曲线出现短跳变。
+**修复**：新增 MinDurationFilter（PitchSmoother 实现），连续 voiced 帧数 < 3（≈70ms）的段视为噪声丢弃。前 minFrames-1 帧输出 unvoiced 占位，达到 minFrames 后开始输出 voiced。
+
+### Bug 31：声区无法可视化
+**现象**：用户无法分辨当前演唱的声区（真声/混声/假声等）。
+**修复**：新增 RegisterClassifier 基于 MIDI + 谱平坦度 + 高频能量比分类 7 种声区。drawCurve 按 register.getColor() 着色（真声暖红、弱混紫、强混橙、假声蓝、头声青、哨声粉）。drawIntersectionLabel 在音名旁追加声区中文名（如 "D4 293Hz · 强混"），可在设置面板关闭。
+
 ## 关键技术参数
 
 | 参数 | 值 | 说明 |
@@ -304,6 +320,13 @@ TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
 | 冻结延迟 | 默认 1000 ms（可配 0~3000ms） | 松手后曲线不随播放移动，便于点击跳转；可在设置面板调整 |
 | 行高缩放 | 默认 1.0x（可配 0.5~2.0x） | 影响卷帘垂直密度，可在设置面板调整 |
 | 滚动速度 | 默认 100 px/s（可配 50~300） | 曲线横向移动速度，可在设置面板调整 |
+| CREPE 模型 | crepe_tiny.tflite (1.87MB) | 输入 [1,1024]@16kHz，输出 [1,360] 概率分布 |
+| CREPE 频率范围 | C2 (32.70Hz) ~ C7 (2093Hz) | 60 bin/八度，6 八度，360 bins |
+| CREPE 推理周期 | 3 帧 @ 44.1kHz | ≈70ms 一次推理（1024 样本缓冲） |
+| 置信度门限 | 默认 0.4（可配 0.3-0.7） | 低于门限的 voiced 检测转为 unvoiced |
+| 最短持续时间 | 默认 3 帧（≈70ms） | 短于阈值的 voiced 段视为噪声丢弃 |
+| 声区分类 | 7 类（NONE/CHEST/WEAK_MIX/STRONG_MIX/FALSETTO/HEAD/WHISTLE） | 基于 MIDI + 谱平坦度 + 高频能量比 |
+| FFT 点数 | 1024 | 内联 radix-2 Cooley-Tukey |
 
 ## 工程约束
 
@@ -332,6 +355,107 @@ TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
 - **黑键嵌进白键**：白键全高全宽，黑键高度 70% 垂直居中跨行（上下各留 15% 白键填补）；先画白键再画黑键，自然呈现"黑键嵌进两白键之间"的真实钢琴视觉
 - **持续高亮与播放跟踪高亮分离**：`sustainedHighlightMidi`（琥珀色，手动按键持续保持）vs `highlightMidi`（青色，跟随曲线交点）；两者可并存，优先级为持续高亮 > 播放跟踪
 - **可配置参数集中在 AppSettings**：缩放、冻结延迟、滚动速度、音域等均通过 AppSettings + SettingsSheet 暴露，设置变更通过 `onDisplayChanged` 回调即时同步到 PianoRollView
+- **core-dsp 是纯 Java 库**：TFLite 相关代码必须在 app 模块
+- **PitchPipeline 通过 PitchDetector 接口注入检测器**：null 时回退 YIN
+- **RegisterClassifier 需通过 acceptAudioFrame 接收音频帧**才能进行频谱分析
+- **VoiceRegisterClassifier 接口的 acceptAudioFrame 是 default 方法**：向后兼容 NoOpClassifier
+- **曲线段在 register 切换时 flush path 并更换 Paint 配置**：避免单 Path 内颜色突变
+
+## 声区分类（v6 Task 2）
+
+`Register` 枚举从 5 类扩展为 7 类，新增头声（HEAD）与哨声（WHISTLE）。颜色采用 RGB 整数（ARGB 0xAARRGGBB）存储在枚举中，core-dsp 模块不依赖 app 资源系统；同时在 `colors.xml` 中定义同名资源供 UI 层直接引用。
+
+| 枚举值 | 中文显示名 | RGB 颜色值 | colors.xml 资源名 |
+|--------|-----------|-----------|-------------------|
+| NONE | 无 | 0xFF4DD0E1（青） | —（默认，无对应资源） |
+| CHEST | 真声 | 0xFFE57373（暖红） | register_chest |
+| WEAK_MIX | 弱混 | 0xFFBA68C8（紫） | register_weak_mix |
+| STRONG_MIX | 强混 | 0xFFFF8A65（橙） | register_strong_mix |
+| FALSETTO | 假声 | 0xFF5C9CE6（蓝） | register_falsetto |
+| HEAD | 头声 | 0xFF26C6DA（深青） | register_head |
+| WHISTLE | 哨声 | 0xFFF06292（粉） | register_whistle |
+
+**用法**：
+- `Register.getDisplayName()` 返回中文名（如 "真声"）
+- `Register.getColor()` 返回 ARGB 整数，可直接用于 `Paint.setColor()` / `Color` 绘制
+- UI 层也可用 `R.color.register_chest` 等资源引用，值与枚举 RGB 一一对应
+
+**PitchEvent 新增 `register` 字段**（v6）：
+- 类型 `Register`，默认 `Register.NONE`，final 字段（保持不可变值对象语义）
+- 新增 8 参数构造函数 `PitchEvent(..., Register register)`
+- 原 7 参数构造函数保持向后兼容：内部委托 8 参数构造并传 `Register.NONE`，现有调用点无需修改
+- `unvoiced(long timeMs)` 工厂返回的事件 register 为 NONE
+- 新增 `getRegister()` getter；`toString()` 末尾追加 ` register=xxx`
+
+> 说明：HEAD 用深青（0xFF26C6DA）与 NONE 的青色（0xFF4DD0E1）区分；NONE 不在 colors.xml 中定义资源，因其为默认/未知状态，UI 通常不渲染或用通用色。
+
+## CREPE 音高引擎（v6 Task 4）
+
+新增基于 CREPE tiny 神经网络的音高检测器，与原 YIN 引擎并存，支持可插拔切换。模型文件 `app/src/main/assets/models/crepe_tiny.tflite`（输入 `[1,1024]` float32 @16kHz，输出 `[1,360]` float32 概率分布）。
+
+### 架构决策（偏离 spec 原文）
+
+spec 原文要把 `CrepePitchDetector` 放在 core-dsp，但 core-dsp 是纯 Java 库（`java-library`，不依赖 Android），而 TFLite `Interpreter` 必须运行在 Android 上。因此拆分为两部分：
+
+| 文件 | 模块 | 依赖 | 职责 |
+|------|------|------|------|
+| `core-dsp/.../PitchDetector.java` | core-dsp | 纯 Java | 音高检测器抽象接口（YIN/CREPE/未来引擎通用） |
+| `core-dsp/.../CrepeMath.java` | core-dsp | 纯 Java | CREPE 输出解码数学（argmax + 抛物线插值 + bin→频率），TDD 单测覆盖 |
+| `app/.../CrepePitchDetector.java` | app | Android + TFLite | CREPE 引擎实现：加载模型、累积帧、推理、调 CrepeMath 解码 |
+
+### PitchDetector 接口
+
+```java
+public interface PitchDetector {
+    void acceptFrame(float[] samples);          // 写入一帧 PCM（单声道，[-1,1]）
+    Optional<PitchDetection> poll();            // 拉取最近一次检测结果（无则 empty）
+    void close();                               // 释放资源
+}
+```
+
+### CrepeMath 解码逻辑（纯 Java，TDD）
+
+把 360-bin 概率分布解码为 `PitchDetection`，三步：
+
+1. **argmax**：找最大概率 bin 索引 `idx`。
+2. **抛物线插值**：用 `idx-1 / idx / idx+1` 三点拟合抛物线，求顶点亚 bin 偏移 `p = 0.5*(left-right)/(left-2*center+right)`，对称峰（分母为 0）安全返回 0。
+3. **bin → 频率**：`frequency = 32.70 * 2^(finalBin / 60)`，60 bin/八度，360 bin 共 6 个八度。
+
+> 频率公式采用本工程非标准标注：32.70 Hz 记作 "C2"（标准音乐中为 C1），故 "C6" = 523.20 Hz、bin 360 ≈ 2093 Hz（"C7"）。`confidence` = 最大概率，钳制到 `[0,1]`。
+
+**单元测试**（`CrepeMathTest`，9/9 通过）：bin0→32.70、bin60→65.41、bin240→523.20、抛物线插值三种情形、argmax、纯音解码到 C3、置信度钳制。
+
+### CrepePitchDetector 实现（Android）
+
+- **构造**：接收 `Context`，用 `AssetManager.openFd` + `MappedByteBuffer` mmap 加载模型，`Interpreter.Options.setNumThreads(2)`。加载失败置 `fallback = true` 并打日志，**不崩溃**，调用方通过 `isFallback()` 回退 YIN。
+- **acceptFrame**：每帧 1024@44.1k 经 `Resampler16k` 重采样为 ≈371@16k 累积进缓冲；缓冲 ≥ 1024 时取末 1024 样本 → 归一化（除以最大绝对值）→ `interpreter.run` → `CrepeMath.decode` 存为最新结果。约每 3 帧（≈14Hz）触发一次推理。
+- **poll**：消费语义——返回最近一次推理结果并清空，避免管线重复发事件；无新结果时返回 `empty`。
+- **close**：释放 `Interpreter`，清空缓冲与结果。
+
+### 关键参数
+
+| 参数 | 值 | 说明 |
+|------|------|------|
+| 模型输入 | `[1][1024]` float @16kHz | CREPE tiny 固定 |
+| 模型输出 | `[1][360]` float | 360 个频率 bin 概率 |
+| 推理线程 | 2 | `Interpreter.Options.setNumThreads(2)` |
+| 触发频率 | ≈14 Hz | 每 3 帧 44.1k（≈43fps / 3）触发一次 |
+| 频率范围 | 32.70 Hz ~ ≈2093 Hz | bin 0 ~ bin 360（C2~C7，本工程标注） |
+| 归一化 | 除以最大绝对值 | 避免幅值过大导致推理异常 |
+| 容错 | `fallback=true` 不崩溃 | 模型加载/推理失败均走 YIN 回退 |
+
+## v6 CREPE 音高引擎
+
+v6 在原 YIN 引擎基础上引入 CREPE 神经网络音高检测与声区可视化，整体提升检测鲁棒性与可读性。详细架构见上文「CREPE 音高引擎（v6 Task 4）」与「声区分类（v6 Task 2）」两节，本节为功能总览。
+
+### 新增功能
+
+- **CREPE tiny 模型音高检测（替代 YIN）**：基于深度学习的音高检测，对噪声/弱信号/泛音鲁棒性更强；通过 `PitchDetector` 接口注入 `PitchPipeline`，CREPE 初始化失败时自动回退 YIN，双引擎可插拔切换。
+- **置信度可视化（alpha 透明度）**：曲线绘制时按检测置信度调整透明度，置信度越高曲线越实，低置信度段视觉变淡，直观反映检测可信程度。
+- **7 类声区分类**：基于 MIDI + 谱平坦度 + 高频能量比判别 NONE/CHEST/WEAK_MIX/STRONG_MIX/FALSETTO/HEAD/WHISTLE 七类声区，曲线按声区颜色着色，音名标签旁追加声区中文名（如 "D4 293Hz · 强混"）。
+- **多级过滤（置信度门限 + 最短持续时间）**：`ConfidenceFilter` 将低置信度 voiced 转为 unvoiced（默认门限 0.4，可配 0.3-0.7）；`MinDurationFilter` 丢弃短于 3 帧（≈70ms）的瞬时 voiced 段，消除噪声伪影与曲线割裂。
+
+> 关键修复：`RegisterClassifier` 的频谱特征依赖原始音频帧，`PitchPipeline` 在 YIN 与 CREPE 两条路径的 `classifier.classify(pe)` 之前均调用 `classifier.acceptAudioFrame(...)` 喂入当前帧；`VoiceRegisterClassifier` 接口以 default 方法声明 `acceptAudioFrame`，向后兼容 `NoOpClassifier` 等不消耗音频的实现。
 
 ## 构建
 

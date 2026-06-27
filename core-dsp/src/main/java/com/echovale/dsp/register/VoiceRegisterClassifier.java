@@ -16,4 +16,11 @@ public interface VoiceRegisterClassifier {
      * @return 分类结果，未分类时返回 {@link Register#NONE}
      */
     Register classify(PitchEvent event);
+
+    /**
+     * 接收音频帧供频谱分析（v6 新增）。
+     * 默认实现为空操作，向后兼容 NoOpClassifier 等不消耗音频的分类器。
+     * 实现类如 RegisterClassifier 重写此方法以维护内部环形缓冲。
+     */
+    default void acceptAudioFrame(float[] samples) {}
 }

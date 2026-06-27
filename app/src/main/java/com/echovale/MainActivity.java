@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.SurfaceView;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -26,14 +27,19 @@ import com.echovale.audio.AudioCacheManager;
 import com.echovale.audio.FileDecodeSource;
 import com.echovale.audio.PianoSynth;
 import com.echovale.audio.PlaybackEngine;
+import com.echovale.dsp.CrepePitchDetector;
+import com.echovale.dsp.PitchDetector;
 import com.echovale.dsp.filter.VoiceFilter;
 import com.echovale.dsp.pipeline.PitchPipeline;
 import com.echovale.dsp.queue.ClipBuffer;
-import com.echovale.dsp.register.NoOpClassifier;
+import com.echovale.dsp.register.RegisterClassifier;
 import com.echovale.dsp.register.PitchEvent;
+import com.echovale.dsp.smooth.ConfidenceFilter;
 import com.echovale.dsp.smooth.MedianPitchSmoother;
+import com.echovale.dsp.smooth.MinDurationFilter;
 import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
+import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
 import com.echovale.dsp.source.SourceKind;
 import com.echovale.service.CaptureService;
@@ -43,6 +49,7 @@ import com.echovale.ui.SettingsSheet;
 import com.echovale.ui.TimelineBar;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -54,6 +61,8 @@ import java.util.function.LongSupplier;
 public class  MainActivity extends AppCompatActivity {
 
     private PitchPipeline pipe;
+    private CrepePitchDetector crepePitchDetector;   // v6 Task 10：CREPE 检测器（pipe.stop 会关闭，onDestroy 兜底）
+    private ConfidenceFilter confidenceFilter;       // v6 Task 13：置信度门限过滤（设置变更时重建）
     private TextView tvStatus;
     private PianoRollView pianoRoll;
     private TimelineBar timelineBar;
@@ -115,6 +124,7 @@ public class  MainActivity extends AppCompatActivity {
 
         // 初始化设置 + 音频缓存
         settings = new AppSettings(this);
+        confidenceFilter = new ConfidenceFilter(settings.getCrepeConfidenceThreshold());
         audioCache = new AudioCacheManager(this);
         applySettingsToPianoRoll();
 
@@ -122,7 +132,10 @@ public class  MainActivity extends AppCompatActivity {
         settings.setListener(new AppSettings.Listener() {
             @Override public void onRangeChanged() { applySettingsToPianoRoll(); }
             @Override public void onFilterChanged() { /* 下次录制生效 */ }
-            @Override public void onSmoothingChanged() { /* 下次录制生效 */ }
+            @Override public void onSmoothingChanged() {
+                // 重建置信度过滤器（阈值可能已变）；下次录制生效
+                confidenceFilter = new ConfidenceFilter(settings.getCrepeConfidenceThreshold());
+            }
             @Override public void onDisplayChanged() { applySettingsToPianoRoll(); }
         });
 
@@ -297,18 +310,24 @@ public class  MainActivity extends AppCompatActivity {
             public SourceKind kind() { return rawSrc.kind(); }
         };
 
+        // v6 Task 10.3 平滑链顺序：ConfidenceFilter → MinDurationFilter → Median → Octave → OneEuro
+        List<PitchSmoother> chain = Arrays.asList(
+                confidenceFilter,
+                new MinDurationFilter(),
+                new MedianPitchSmoother(settings.getProbThreshold(), settings.getMedianWindow()),
+                new OctaveConsistencyFilter(),
+                new OneEuroPitchSmoother(settings.getOneEuroMinCutoff(), settings.getOneEuroBeta()));
         pipe = new PitchPipeline(
                 wrapped,
-                new NoOpClassifier(),
+                chain,
+                new RegisterClassifier(),
                 ev -> runOnUiThread(() -> {
                     pianoRoll.onPitchEvent(ev);
                     clipBuffer.append(ev);
                     tvStatus.setText(ev.toString());
                 }),
                 audioClock,
-                new MedianPitchSmoother(settings.getProbThreshold(), settings.getMedianWindow()),
-                new OctaveConsistencyFilter(),
-                new OneEuroPitchSmoother(settings.getOneEuroMinCutoff(), settings.getOneEuroBeta()));
+                buildDetector());
         pipe.start();
         timelineBar.setRecordMode(true);
         timelineBar.setPlaying(false);
@@ -381,6 +400,7 @@ public class  MainActivity extends AppCompatActivity {
         CaptureService.audioCache = audioCache;
         CaptureService.voiceFilterConfig = new CaptureService.VoiceFilterConfig(
                 settings.isVoiceFilterOn(), settings.getLowCutHz(), settings.getHighCutHz());
+        CaptureService.confidenceThreshold = settings.getCrepeConfidenceThreshold();
 
         // 设置 sink 供 CaptureService 使用
         CaptureService.sink = createPitchSink();
@@ -409,6 +429,7 @@ public class  MainActivity extends AppCompatActivity {
         CaptureService.audioCache = audioCache;
         CaptureService.voiceFilterConfig = new CaptureService.VoiceFilterConfig(
                 settings.isVoiceFilterOn(), settings.getLowCutHz(), settings.getHighCutHz());
+        CaptureService.confidenceThreshold = settings.getCrepeConfidenceThreshold();
 
         // 设置 sink 供 CaptureService 使用
         CaptureService.sink = createPitchSink();
@@ -543,6 +564,7 @@ public class  MainActivity extends AppCompatActivity {
         CaptureService.audioCache = audioCache;
         CaptureService.voiceFilterConfig = new CaptureService.VoiceFilterConfig(
                 settings.isVoiceFilterOn(), settings.getLowCutHz(), settings.getHighCutHz());
+        CaptureService.confidenceThreshold = settings.getCrepeConfidenceThreshold();
         CaptureService.sink = createPitchSink();
         if (currentSourceKind == SourceKind.MICROPHONE) {
             CaptureService.start(this, SourceKind.MICROPHONE);
@@ -553,6 +575,16 @@ public class  MainActivity extends AppCompatActivity {
         timelineBar.setPlaying(false);
     }
 
+    /** 创建 CREPE 检测器；模型加载失败时返回 null 以回退 YIN 路径（Task 9 装配）。 */
+    private PitchDetector buildDetector() {
+        crepePitchDetector = new CrepePitchDetector(this);
+        if (crepePitchDetector.isFallback()) {
+            Log.w("MainActivity", "CREPE 模型不可用，回退 YIN 路径");
+            return null;
+        }
+        return crepePitchDetector;
+    }
+
     /** 应用设置到 PianoRollView。 */
     private void applySettingsToPianoRoll() {
         if (pianoRoll == null || settings == null) return;
@@ -560,6 +592,7 @@ public class  MainActivity extends AppCompatActivity {
         pianoRoll.setScrollSpeed(settings.getScrollSpeed());
         pianoRoll.setScale(settings.getScale());
         pianoRoll.setFreezeDelayMs(settings.getFreezeDelayMs());
+        pianoRoll.setRegisterDisplayEnabled(settings.getRegisterDisplayEnabled());
     }
 
     @Override
@@ -567,6 +600,11 @@ public class  MainActivity extends AppCompatActivity {
         super.onDestroy();
         stopPlayback();
         if (pipe != null) pipe.stop();
+        // 安全兜底：pipe.stop() 已会关闭检测器，此处防止未启动管线时泄漏
+        if (crepePitchDetector != null) {
+            crepePitchDetector.close();
+            crepePitchDetector = null;
+        }
         stopService(new Intent(this, CaptureService.class));
         audioCache.clear();
         if (pianoSynth != null) pianoSynth.release();

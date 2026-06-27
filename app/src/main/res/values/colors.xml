@@ -27,4 +27,12 @@
     <color name="ic_launcher_background">#0E1116</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <!-- 声区颜色（v6：与 Register 枚举 RGB 值一一对应，供 UI 层直接引用） -->
+    <color name="register_chest">#FFE57373</color>
+    <color name="register_weak_mix">#FFBA68C8</color>
+    <color name="register_strong_mix">#FFFF8A65</color>
+    <color name="register_falsetto">#FF5C9CE6</color>
+    <color name="register_head">#FF26C6DA</color>
+    <color name="register_whistle">#FFF06292</color>
 </resources>
