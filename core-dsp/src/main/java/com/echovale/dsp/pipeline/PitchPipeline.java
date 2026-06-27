@@ -3,6 +3,7 @@ package com.echovale.dsp.pipeline;
 import be.tarsos.dsp.AudioDispatcher;
 import be.tarsos.dsp.pitch.PitchDetectionHandler;
 import be.tarsos.dsp.pitch.PitchProcessor;
+import be.tarsos.dsp.pitch.Yin;
 import com.echovale.dsp.PitchDetection;
 import com.echovale.dsp.note.Note;
 import com.echovale.dsp.note.PitchToNoteConverter;
@@ -12,7 +13,9 @@ import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.register.VoiceRegisterClassifier;
 import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
+import com.echovale.dsp.source.SourceKind;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
@@ -83,7 +86,16 @@ public class PitchPipeline {
     /** 启动管线：起源线程推送帧，起 dispatcher 线程检测 + 平滑 + 输出。 */
     public void start() {
         queue = new PcmFrameQueue(QUEUE_CAPACITY);
-        source.start(queue::offer);
+        // 文件离线解码必须全量处理，用阻塞入队（不丢帧）；
+        // 实时录制用丢最旧策略（保证采集线程不阻塞）。
+        final boolean realtime = source.kind() != SourceKind.FILE;
+        source.start(frame -> {
+            if (realtime) {
+                queue.offer(frame);
+            } else {
+                queue.offerBlocking(frame);
+            }
+        });
 
         PcmFrameQueueInputStream stream = new PcmFrameQueueInputStream(queue);
         dispatcher = new AudioDispatcher(stream, BUFFER_SIZE, OVERLAP);
@@ -105,8 +117,19 @@ public class PitchPipeline {
             sink.accept(pe);
         };
 
-        dispatcher.addAudioProcessor(new PitchProcessor(
-                PitchProcessor.PitchEstimationAlgorithm.YIN, SAMPLE_RATE, BUFFER_SIZE, handler));
+        PitchProcessor yinProcessor = new PitchProcessor(
+                PitchProcessor.PitchEstimationAlgorithm.YIN, SAMPLE_RATE, BUFFER_SIZE, handler);
+        // 设置 YIN 阈值为 0.15（减少误检，默认 0.1）
+        try {
+            Field detectorField = PitchProcessor.class.getDeclaredField("detector");
+            detectorField.setAccessible(true);
+            Yin yin = new Yin(SAMPLE_RATE, BUFFER_SIZE, 0.15);
+            detectorField.set(yinProcessor, yin);
+        } catch (Exception e) {
+            // 反射失败时兜底使用默认 YIN（threshold=0.1），不影响主流程
+            System.err.println("PitchPipeline: 无法设置 YIN 阈值，使用默认值 0.1");
+        }
+        dispatcher.addAudioProcessor(yinProcessor);
 
         dispatcherThread = new Thread(dispatcher::run, "PitchPipeline-Dispatcher");
         dispatcherThread.start();

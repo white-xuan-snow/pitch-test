@@ -39,6 +39,11 @@ public final class ClipBuffer {
         return result;
     }
 
+    /** 删除所有时间戳大于 timeMs 的事件（定位截断用）。 */
+    public synchronized void truncateAfter(long timeMs) {
+        entries.removeIf(e -> e.getTimeMs() > timeMs);
+    }
+
     /** 清空缓冲。 */
     public synchronized void clear() {
         entries.clear();

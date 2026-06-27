@@ -12,6 +12,8 @@ android {
         targetSdk 35
         versionCode 1
         versionName "1.0"
+        // 构建时间戳，每次构建自动更新，用于 UI 上区分当前 APK 来自哪次构建
+        buildConfigField "String", "BUILD_TIME", "\"" + new Date().format("MMdd-HHmm") + "\""
     }
 
     compileOptions {
@@ -23,6 +25,7 @@ android {
         // 离线模式(D11)：androidx.databinding:viewbinding:8.13.2 运行时 jar 未缓存，
         // 暂关闭 viewBinding；后续 UI 阶段如需可联网后开启或 vendored 该 jar。现用 findViewById。
         viewBinding false
+        buildConfig true   // 启用 BuildConfig 生成，用于注入构建时间戳
     }
 
     buildTypes {

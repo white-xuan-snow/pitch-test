@@ -175,7 +175,7 @@ public class SettingsSheet extends DialogFragment {
 
         final TextView tvScroll = new TextView(requireContext());
         tvScroll.setText("滚动速度: " + (int) settings.getScrollSpeed() + "px/s");
-        SeekBar sbScroll = makeSeekBar(50, 200, (int) settings.getScrollSpeed());
+        SeekBar sbScroll = makeSeekBar(50, 300, (int) settings.getScrollSpeed());
         sbScroll.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
                 settings.setScrollSpeed((float) v);
@@ -200,6 +200,40 @@ public class SettingsSheet extends DialogFragment {
         });
         layout.addView(tvKeyH);
         layout.addView(sbKeyH);
+
+        // 缩放（0.5~2.0，步进 0.1）：SeekBar 5~20，显示时除以 10
+        final TextView tvScale = new TextView(requireContext());
+        tvScale.setText("缩放: " + String.format("%.1f", settings.getScale()) + "x");
+        SeekBar sbScale = makeSeekBar(5, 20, Math.round(settings.getScale() * 10));
+        sbScale.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                float val = v / 10f;
+                settings.setScale(val);
+                tvScale.setText("缩放: " + String.format("%.1f", val) + "x");
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvScale);
+        layout.addView(sbScale);
+
+        // 冻结延迟（0~3000ms，步进 100）：松手后曲线冻结持续时间
+        final TextView tvFreeze = new TextView(requireContext());
+        tvFreeze.setText("冻结延迟: " + settings.getFreezeDelayMs() + "ms");
+        SeekBar sbFreeze = new SeekBar(requireContext());
+        sbFreeze.setMax(30);  // 0~30，乘以 100 得 ms
+        sbFreeze.setProgress((int) (settings.getFreezeDelayMs() / 100));
+        sbFreeze.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                long ms = v * 100L;
+                settings.setFreezeDelayMs(ms);
+                tvFreeze.setText("冻结延迟: " + ms + "ms");
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvFreeze);
+        layout.addView(sbFreeze);
 
         root.addView(layout);
         return new MaterialAlertDialogBuilder(requireContext())

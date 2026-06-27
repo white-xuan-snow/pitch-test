@@ -27,6 +27,8 @@ public class AppSettings {
     public static final String KEY_ONE_EURO_BETA = "one_euro_beta";
     public static final String KEY_SCROLL_SPEED = "scroll_speed";
     public static final String KEY_KEY_HEIGHT = "key_height";
+    public static final String KEY_SCALE = "scale";               // 行高缩放（0.5~2.0）
+    public static final String KEY_FREEZE_DELAY_MS = "freeze_delay_ms";  // 拖动冻结延迟（0~3000ms）
 
     // ---- 默认值 ----
     public static final int DEFAULT_MIDI_LO = 45;      // A2
@@ -36,10 +38,12 @@ public class AppSettings {
     public static final float DEFAULT_HIGH_CUT = 1000f;
     public static final float DEFAULT_PROB_THRESHOLD = 0.9f;
     public static final int DEFAULT_MEDIAN_WINDOW = 5;
-    public static final float DEFAULT_ONE_EURO_MIN_CUTOFF = 1.0f;
-    public static final float DEFAULT_ONE_EURO_BETA = 0.05f;
+    public static final float DEFAULT_ONE_EURO_MIN_CUTOFF = 0.8f;
+    public static final float DEFAULT_ONE_EURO_BETA = 0.03f;
     public static final float DEFAULT_SCROLL_SPEED = 100f;
     public static final float DEFAULT_KEY_HEIGHT = 28f;
+    public static final float DEFAULT_SCALE = 1.0f;
+    public static final long DEFAULT_FREEZE_DELAY_MS = 1000L;
 
     public AppSettings(Context context) {
         prefs = context.getApplicationContext()
@@ -132,6 +136,22 @@ public class AppSettings {
     }
     public void setKeyHeight(float v) {
         prefs.edit().putFloat(KEY_KEY_HEIGHT, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+    /** 行高缩放（0.5~2.0），影响卷帘垂直方向密度。 */
+    public float getScale() {
+        return prefs.getFloat(KEY_SCALE, DEFAULT_SCALE);
+    }
+    public void setScale(float v) {
+        prefs.edit().putFloat(KEY_SCALE, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+    /** 拖动松手后冻结延迟（ms，0~3000），冻结期内曲线不随播放移动。 */
+    public long getFreezeDelayMs() {
+        return prefs.getLong(KEY_FREEZE_DELAY_MS, DEFAULT_FREEZE_DELAY_MS);
+    }
+    public void setFreezeDelayMs(long v) {
+        prefs.edit().putLong(KEY_FREEZE_DELAY_MS, v).apply();
         if (listener != null) listener.onDisplayChanged();
     }
 

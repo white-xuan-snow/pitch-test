@@ -10,6 +10,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.SurfaceView;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -19,8 +21,10 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
+import com.echovale.BuildConfig;
 import com.echovale.audio.AudioCacheManager;
 import com.echovale.audio.FileDecodeSource;
+import com.echovale.audio.PianoSynth;
 import com.echovale.audio.PlaybackEngine;
 import com.echovale.dsp.filter.VoiceFilter;
 import com.echovale.dsp.pipeline.PitchPipeline;
@@ -47,7 +51,7 @@ import java.util.function.LongSupplier;
 /**
  * 主界面入口（v2）：三种音频源 → VoiceFilter → PitchPipeline → 曲线卷帘 + 回放。
  */
-public class MainActivity extends AppCompatActivity {
+public class  MainActivity extends AppCompatActivity {
 
     private PitchPipeline pipe;
     private TextView tvStatus;
@@ -57,22 +61,53 @@ public class MainActivity extends AppCompatActivity {
     private AppSettings settings;
     private AudioCacheManager audioCache;
     private PlaybackEngine playbackEngine;
+    private PianoSynth pianoSynth;
     private File cachedWavFile;
     private ActivityResultLauncher<String[]> openDoc;
     private ActivityResultLauncher<String[]> permLauncher;
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private boolean isRecording = false;
+    private SessionState sessionState = SessionState.IDLE;
+    private SourceKind currentSourceKind = null;
+    private int savedResultCode;
+    private Intent savedData;
     private final Handler playbackHandler = new Handler(Looper.getMainLooper());
     private Runnable playbackPollRunnable;
+
+    private enum SessionState { IDLE, RECORDING, PLAYING }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        // 设置首选刷新率（在支持120Hz的设备上生效）
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        params.preferredRefreshRate = 120.0f;
+        getWindow().setAttributes(params);
+
         tvStatus = findViewById(R.id.tvStatus);
         pianoRoll = findViewById(R.id.pianoRoll);
         timelineBar = findViewById(R.id.timelineBar);
+
+        // 左上角显示构建版本标识（构建时间戳），用于区分当前 APK 来自哪次构建
+        TextView tvBuild = findViewById(R.id.tvBuildVersion);
+        tvBuild.setText("build " + BuildConfig.BUILD_TIME);
+
+        // 初始化钢琴音色合成器
+        pianoSynth = new PianoSynth(this);
+
+        // 钢琴卷帘曲线区点击 → 跳转播放（仅播放模式生效，录制模式点击由 View 内部处理为回跳）
+        pianoRoll.setOnTapListener((timeMs, midiFloat) -> {
+            if (isRecording) {
+                stopRecording();
+                enterPlaybackMode();
+            }
+            startPlaybackAt(Math.max(0, timeMs));
+        });
+
+        // 钢琴键点击 → 播放对应标准钢琴音色（所有模式均生效）
+        pianoRoll.setOnPianoKeyListener(midi -> pianoSynth.play(midi));
         Button btnFile = findViewById(R.id.btnFile);
         Button btnMic = findViewById(R.id.btnMic);
         Button btnSys = findViewById(R.id.btnSys);
@@ -105,11 +140,65 @@ public class MainActivity extends AppCompatActivity {
                 timelineBar.setPosition(positionMs);
             }
             @Override public void onPlayClick() {
-                startPlaybackAt(pianoRoll.getViewPositionMs());
+                if (sessionState == SessionState.RECORDING) {
+                    stopRecording();
+                    enterPlaybackMode();
+                    // 停止录制后停留在当前录制位置（末尾），不跳回开头
+                    long sessionDur = pianoRoll.getSessionDurationMs();
+                    pianoRoll.setPlaybackPositionMs(sessionDur);
+                    startPlaybackAt(pianoRoll.getViewPositionMs());
+                } else if (sessionState == SessionState.PLAYING
+                        && playbackEngine != null && playbackEngine.isPlaying()) {
+                    // 暂停：停留在当前播放时间，不跳回开头
+                    long currentPos = playbackEngine.getPositionMs();
+                    playbackEngine.pause();
+                    stopPlaybackPositionPolling();  // 立即停止轮询，避免 else 分支误触发复位
+                    timelineBar.setPlaying(false);
+                    timelineBar.setPosition(currentPos);
+                    pianoRoll.setPlaybackPositionMs(currentPos);
+                } else {
+                    // 从暂停处继续播放
+                    startPlaybackAt(pianoRoll.getViewPositionMs());
+                }
             }
             @Override public void onPauseClick() {
-                if (playbackEngine != null) playbackEngine.pause();
-                timelineBar.setPlaying(false);
+                if (playbackEngine != null) {
+                    long currentPos = playbackEngine.getPositionMs();
+                    playbackEngine.pause();
+                    stopPlaybackPositionPolling();  // 立即停止轮询，避免误触发复位
+                    timelineBar.setPlaying(false);
+                    timelineBar.setPosition(currentPos);
+                    pianoRoll.setPlaybackPositionMs(currentPos);
+                }
+            }
+            @Override public void onRecordClick() {
+                if (sessionState == SessionState.RECORDING) return;
+                if (sessionState == SessionState.PLAYING) stopPlayback();
+                if (currentSourceKind == SourceKind.FILE) {
+                    Toast.makeText(MainActivity.this, "导入文件不支持录制", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                // 定位后继续录制：已有缓存 + 非文件源 → 追加录制
+                if (sessionState == SessionState.IDLE && cachedWavFile != null
+                        && currentSourceKind != null && currentSourceKind != SourceKind.FILE) {
+                    resumeRecordingAfterSeek();
+                    return;
+                }
+                boolean hasMic = ContextCompat.checkSelfPermission(MainActivity.this,
+                        Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+                if (hasMic) {
+                    startMic();
+                } else {
+                    permLauncher.launch(new String[]{ Manifest.permission.RECORD_AUDIO });
+                }
+            }
+            @Override public void onRecordPauseClick() {
+                stopRecording();
+                enterPlaybackMode();
+                // 停止录制后停留在当前录制位置（末尾），不跳回开头
+                long sessionDur = pianoRoll.getSessionDurationMs();
+                pianoRoll.setPlaybackPositionMs(sessionDur);
+                timelineBar.setPosition(sessionDur);
             }
         });
 
@@ -163,12 +252,16 @@ public class MainActivity extends AppCompatActivity {
 
     /** 文件导入：全量解码 → 写缓存 → onComplete 自动进入播放模式。 */
     private void startFile(Uri uri) {
+        pianoRoll.clearWaveform();
         stopPlayback();
         stopService(new Intent(this, CaptureService.class));
         if (pipe != null) { pipe.stop(); pipe = null; }
         pianoRoll.clear();
         clipBuffer.clear();
         isRecording = true;
+        sessionState = SessionState.RECORDING;
+        currentSourceKind = SourceKind.FILE;
+        timelineBar.setRecordEnabled(false);
         audioCache.beginCache("file");
 
         VoiceFilter vf = settings.isVoiceFilterOn()
@@ -226,6 +319,7 @@ public class MainActivity extends AppCompatActivity {
     private void onFileDecodeComplete() {
         if (pipe != null) { pipe.stop(); pipe = null; }
         isRecording = false;
+        sessionState = SessionState.IDLE;
         cachedWavFile = audioCache.finishCache();
         enterPlaybackMode();
     }
@@ -243,18 +337,26 @@ public class MainActivity extends AppCompatActivity {
         List<PitchEvent> snap = clipBuffer.snapshot();
         final long firstTs = snap.isEmpty() ? 0 : snap.get(0).getTimeMs();
         pianoRoll.setPlaybackMode(true);
-        pianoRoll.clear();
-        // 归一化为 0 起始时间戳（Hybrid 模型）
+        // 归一化为 0 起始时间戳，直接批量灌入（绕过容量 256 的队列）
+        List<PitchEvent> normalized = new java.util.ArrayList<>(snap.size());
         for (PitchEvent ev : snap) {
-            pianoRoll.onPitchEvent(new PitchEvent(
+            normalized.add(new PitchEvent(
                     ev.getTimeMs() - firstTs, ev.getFrequency(), ev.getMidi(),
                     ev.getNoteName(), ev.getCents(), ev.getProbability(), ev.isVoiced()));
         }
+        pianoRoll.setEventsDirectly(normalized);
+        pianoRoll.setWaveform(cachedWavFile);
         playbackEngine = new PlaybackEngine(cachedWavFile, snap, ev ->
                 runOnUiThread(() -> {
                     tvStatus.setText(ev.toString());
                     pianoRoll.setHighlightMidi(ev.isVoiced() ? ev.getMidi() : -1);
                 }));
+        // 同步音频总时长给卷帘，用于播放模式拖动边界钳制（不能拖过缓存末尾）
+        pianoRoll.setDurationMs(playbackEngine.getDurationMs());
+        // 120fps：设置位置提供者，渲染线程每帧直接从 PlaybackEngine 拉取最新播放位置，
+        // 不依赖主线程 8ms 轮询，确保曲线/钢琴键以 vsync 帧率更新
+        pianoRoll.setPositionProvider(playbackEngine::getPositionMs);
+        sessionState = SessionState.PLAYING;
         timelineBar.setRecordMode(false);
         timelineBar.setPlaying(false);
         timelineBar.setDuration(playbackEngine.getDurationMs());
@@ -263,11 +365,16 @@ public class MainActivity extends AppCompatActivity {
 
     /** 启动麦克风前台服务。 */
     private void startMic() {
-        stopPlayback();
+        pianoRoll.clearWaveform();
+        if (sessionState == SessionState.PLAYING) stopPlayback();
         if (pipe != null) { pipe.stop(); pipe = null; }
         pianoRoll.clear();
         clipBuffer.clear();
         isRecording = true;
+        sessionState = SessionState.RECORDING;
+        currentSourceKind = SourceKind.MICROPHONE;
+        timelineBar.setRecording(true);
+        timelineBar.setRecordEnabled(true);
 
         // 开始音频缓存
         audioCache.beginCache("mic");
@@ -284,11 +391,18 @@ public class MainActivity extends AppCompatActivity {
 
     /** 启动系统内录前台服务（C5 时序：用户已授权 → 服务内 getMediaProjection）。 */
     private void startSystem(int resultCode, Intent data) {
-        stopPlayback();
+        pianoRoll.clearWaveform();
+        if (sessionState == SessionState.PLAYING) stopPlayback();
         if (pipe != null) { pipe.stop(); pipe = null; }
         pianoRoll.clear();
         clipBuffer.clear();
         isRecording = true;
+        sessionState = SessionState.RECORDING;
+        currentSourceKind = SourceKind.SYSTEM;
+        savedResultCode = resultCode;
+        savedData = data;
+        timelineBar.setRecording(true);
+        timelineBar.setRecordEnabled(true);
 
         // 开始音频缓存
         audioCache.beginCache("sys");
@@ -324,29 +438,62 @@ public class MainActivity extends AppCompatActivity {
 
     /** 从指定位置（0 起始 ms）开始播放。 */
     private void startPlaybackAt(long seekMs) {
+        if (sessionState == SessionState.RECORDING) stopRecording();
         if (playbackEngine == null && !enterPlaybackMode()) return;
         pianoRoll.resetScrollX();
+        // 自然结束回调：复位到起点，停止轮询，UI 恢复"暂停"状态
+        playbackEngine.setCompletionCallback(success -> runOnUiThread(() -> {
+            if (sessionState != SessionState.PLAYING) return;  // 状态已切走则忽略
+            stopPlaybackPositionPolling();
+            timelineBar.setPlaying(false);
+            timelineBar.setPosition(0);
+            pianoRoll.setPlaybackPositionMs(0);
+            pianoRoll.resetScrollX();
+            pianoRoll.setHighlightMidi(-1);
+            tvStatus.setText("播放结束，点击播放按钮可重新开始");
+            // 保留 sessionState = PLAYING 以便用户可重新点播放
+        }));
         playbackEngine.play(seekMs);
+        sessionState = SessionState.PLAYING;
         pianoRoll.setPlaybackPositionMs(seekMs);
         timelineBar.setPlaying(true);
         startPlaybackPositionPolling();
     }
 
-    /** 50ms 轮询播放位置 → 同步卷帘播放头与时间轴。 */
+    /** 8ms 轮询播放位置 → 同步时间轴进度条；同时兜底检测播放结束。 */
     private void startPlaybackPositionPolling() {
         stopPlaybackPositionPolling();
         playbackPollRunnable = new Runnable() {
             @Override
             public void run() {
+                if (sessionState != SessionState.PLAYING) {
+                    return;  // 不再轮询
+                }
                 if (playbackEngine != null && playbackEngine.isPlaying()) {
                     long pos = playbackEngine.getPositionMs();
-                    pianoRoll.setPlaybackPositionMs(pos);
+                    // PianoRollView 已通过 positionProvider 每帧拉取位置（120fps），
+                    // 此处仅同步时间轴进度条
                     timelineBar.setPosition(pos);
+                    playbackHandler.postDelayed(this, 8);
+                } else if (playbackEngine != null) {
+                    // 兜底：completion callback 失效时，靠 isPlaying() 检测自然结束
+                    // 仅当播放位置已到末尾才视为自然结束（避免暂停时误触发复位）
+                    long pos = playbackEngine.getPositionMs();
+                    long dur = playbackEngine.getDurationMs();
+                    if (pos >= dur - 50) {
+                        stopPlaybackPositionPolling();
+                        timelineBar.setPlaying(false);
+                        timelineBar.setPosition(0);
+                        pianoRoll.setPlaybackPositionMs(0);
+                        pianoRoll.resetScrollX();
+                        pianoRoll.setHighlightMidi(-1);
+                        tvStatus.setText("播放结束，点击播放按钮可重新开始");
+                    }
+                    // 否则：暂停状态，不复位，保留当前位置
                 }
-                playbackHandler.postDelayed(this, 50);
             }
         };
-        playbackHandler.postDelayed(playbackPollRunnable, 50);
+        playbackHandler.postDelayed(playbackPollRunnable, 8);
     }
 
     private void stopPlaybackPositionPolling() {
@@ -359,10 +506,13 @@ public class MainActivity extends AppCompatActivity {
     /** 停止回放。 */
     private void stopPlayback() {
         stopPlaybackPositionPolling();
+        sessionState = SessionState.IDLE;
         if (playbackEngine != null) {
             playbackEngine.stop();
             playbackEngine = null;
         }
+        // 清除位置提供者引用，避免渲染线程持有已释放的 PlaybackEngine 引用
+        pianoRoll.setPositionProvider(null);
         pianoRoll.setPlaybackMode(false);
         timelineBar.setPlaying(false);
     }
@@ -370,10 +520,37 @@ public class MainActivity extends AppCompatActivity {
     /** 停止录制，完成缓存。 */
     private void stopRecording() {
         isRecording = false;
+        sessionState = SessionState.IDLE;
+        timelineBar.setRecording(false);
         if (pipe != null) { pipe.stop(); pipe = null; }
         stopService(new Intent(this, CaptureService.class));
         cachedWavFile = audioCache.finishCache();
+        CaptureService.startTimeOffsetMs = 0;
         timelineBar.setRecordMode(false);
+    }
+
+    /** 定位后继续录制：截断 ClipBuffer + 追加缓存 + 偏移时间戳。 */
+    private void resumeRecordingAfterSeek() {
+        long resumePosMs = pianoRoll.getViewPositionMs();
+        clipBuffer.truncateAfter(resumePosMs);
+        audioCache.resumeCache(cachedWavFile);
+        CaptureService.startTimeOffsetMs = resumePosMs;
+        if (pipe != null) { pipe.stop(); pipe = null; }
+        isRecording = true;
+        sessionState = SessionState.RECORDING;
+        timelineBar.setRecording(true);
+        timelineBar.setRecordEnabled(true);
+        CaptureService.audioCache = audioCache;
+        CaptureService.voiceFilterConfig = new CaptureService.VoiceFilterConfig(
+                settings.isVoiceFilterOn(), settings.getLowCutHz(), settings.getHighCutHz());
+        CaptureService.sink = createPitchSink();
+        if (currentSourceKind == SourceKind.MICROPHONE) {
+            CaptureService.start(this, SourceKind.MICROPHONE);
+        } else if (currentSourceKind == SourceKind.SYSTEM) {
+            CaptureService.start(this, SourceKind.SYSTEM, savedResultCode, savedData);
+        }
+        timelineBar.setRecordMode(true);
+        timelineBar.setPlaying(false);
     }
 
     /** 应用设置到 PianoRollView。 */
@@ -381,6 +558,8 @@ public class MainActivity extends AppCompatActivity {
         if (pianoRoll == null || settings == null) return;
         pianoRoll.setRange(settings.getMidiLo(), settings.getMidiHi());
         pianoRoll.setScrollSpeed(settings.getScrollSpeed());
+        pianoRoll.setScale(settings.getScale());
+        pianoRoll.setFreezeDelayMs(settings.getFreezeDelayMs());
     }
 
     @Override
@@ -390,5 +569,6 @@ public class MainActivity extends AppCompatActivity {
         if (pipe != null) pipe.stop();
         stopService(new Intent(this, CaptureService.class));
         audioCache.clear();
+        if (pianoSynth != null) pianoSynth.release();
     }
 }

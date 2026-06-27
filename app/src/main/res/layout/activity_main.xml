@@ -49,11 +49,27 @@
         app:layout_constraintTop_toTopOf="@+id/pianoRoll"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <!-- 构建版本标识（左上角浮层，用于区分当前 APK 来自哪次构建） -->
+    <TextView
+        android:id="@+id/tvBuildVersion"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:layout_marginStart="8dp"
+        android:padding="4dp"
+        android:text="build ----"
+        android:textColor="@color/text_secondary"
+        android:textSize="@dimen/text_caption"
+        android:alpha="0.6"
+        android:background="@color/bg_surface"
+        app:layout_constraintTop_toTopOf="@+id/pianoRoll"
+        app:layout_constraintStart_toStartOf="parent" />
+
     <!-- 时间轴+播放控制条 -->
     <com.echovale.ui.TimelineBar
         android:id="@+id/timelineBar"
         android:layout_width="0dp"
-        android:layout_height="56dp"
+        android:layout_height="64dp"
         app:layout_constraintBottom_toTopOf="@+id/btnFile"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />

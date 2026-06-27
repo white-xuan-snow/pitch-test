@@ -8,4 +8,5 @@
     <dimen name="roll_bar_corner">4dp</dimen>
     <dimen name="text_caption">12sp</dimen>
     <dimen name="text_title">18sp</dimen>
+    <dimen name="rec_btn_radius">24dp</dimen>
 </resources>

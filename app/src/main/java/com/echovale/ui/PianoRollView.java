@@ -1,23 +1,36 @@
 package com.echovale.ui;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.util.AttributeSet;
+import android.view.Choreographer;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
+import android.widget.OverScroller;
+
+import java.util.function.LongSupplier;
 
 import com.echovale.R;
 import com.echovale.dsp.register.PitchEvent;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -37,12 +50,29 @@ import java.util.concurrent.ArrayBlockingQueue;
  */
 public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback {
 
+    /** 钢琴卷帘曲线区点击回调接口（播放模式下生效，定位到指定时间并回放）。 */
+    public interface OnPianoRollTapListener {
+        void onTap(long timeMs, float midiFloat);
+    }
+    private OnPianoRollTapListener tapListener;
+    public void setOnTapListener(OnPianoRollTapListener listener) {
+        this.tapListener = listener;
+    }
+
+    /** 钢琴键点击回调接口（点击左侧琴键时触发，用于播放标准钢琴音色）。 */
+    public interface OnPianoKeyListener {
+        void onPianoKey(int midi);
+    }
+    private OnPianoKeyListener keyListener;
+    public void setOnPianoKeyListener(OnPianoKeyListener listener) {
+        this.keyListener = listener;
+    }
+
     // ---- 音域（可配） ----
     private volatile int midiLo = 45;    // A2 默认
     private volatile int midiHi = 84;    // C6 默认
 
     // ---- 时间 ----
-    private static final int FPS_SLEEP_MS = 33;            // ~30fps
     private volatile float pxPerSec = 100f;                 // 滚动速度（可配）
 
     // ---- 队列 ----
@@ -80,23 +110,70 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private final Paint labelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint labelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path curvePath = new Path();
+    // 波形画笔
+    private final Paint waveformBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waveformPlayheadPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 3D 写实琴键画笔
+    private final Paint keyWhiteTopPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyWhiteBotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyBlackTopPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyBlackBotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyHighlightStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     // ---- 状态 ----
     private final ArrayBlockingQueue<PitchEvent> eventQueue = new ArrayBlockingQueue<>(QUEUE_CAP);
     private final List<PitchEvent> allEvents = new ArrayList<>();  // 完整会话事件（v2）
     private volatile boolean running = false;
-    private Thread renderThread;
+    private HandlerThread renderThread;
+    private Handler renderHandler;
     private volatile float scale = 1.0f;
     private final ScaleGestureDetector scaleDetector;
     private final GestureDetector panDetector;
 
     // ---- 拖动偏移 ----
-    private volatile float scrollX = 0f;   // 横向偏移（像素，正值=向右拖看历史）
+    private volatile float scrollX = 0f;   // 横向偏移（像素，正值=向右拖看历史，负值=向左拖看未来）
     private volatile float scrollY = 0f;   // 纵向偏移（像素，正值=向下拖看更高音）
     private volatile boolean playbackMode = false;  // true=可拖动历史，false=跟随实时
     private volatile long sessionStartMs = 0;  // 会话起始时间（用于计算时间偏移）
     private volatile long playbackPositionMs = 0;  // 播放头位置（0 起始，由轮询更新）
-    private volatile int highlightMidi = -1;  // 当前高亮琴键 MIDI 音符号
+    private volatile long durationMs = 0;  // 音频总时长（用于播放模式拖动边界钳制）
+    private volatile int highlightMidi = -1;  // 播放跟踪高亮（青色，跟随曲线交点）
+    private volatile int sustainedHighlightMidi = -1;  // 手动按键持续高亮（琥珀色，直到按其他键）
+
+    // ---- 录制模式松手回正动画 ----
+    private ValueAnimator scrollAnimator;
+
+    // ---- fling 惯性滑动：OverScroller 标准物理阻尼（X/Y 两轴通用） ----
+    private OverScroller scroller;
+    private int minFlingVelocity = 50;  // 系统最小 fling 速度阈值（px/s），低于此不触发
+    private volatile boolean flingPending = false;  // 主线程 onFling 置位，渲染线程消费
+    private volatile float pendingVX = 0f;
+    private volatile float pendingVY = 0f;
+
+    // ---- 拖动冻结：滑动时停止播放驱动曲线移动，松手后延迟恢复 ----
+    private volatile boolean freezeActive = false;      // 用户正在交互（拖动/fling中）
+    private volatile long frozenRefMs = 0;              // 冻结时的参考时间（播放头/录制头位置）
+    private volatile long freezeEndTimeMs = 0;          // 冻结到期时间（松手 +延迟），到期后恢复播放驱动
+    private volatile long freezeDelayMs = 1000;         // 松手后冻结持续时间（可配）
+    private boolean wasFrozen = false;                  // 上一帧是否冻结（检测解冻瞬间，强制同步位置）
+
+    // ---- 120fps 位置拉取：渲染线程每帧直接从 PlaybackEngine 拉取最新位置 ----
+    private volatile LongSupplier positionProvider = null;
+
+    // ---- 波形数据 ----
+    private float[] waveformPeaks;       // 降采样振幅峰值 [0,1]
+    private long waveformDurationMs = 0; // 波形对应音频总时长
+    private float waveformHeight = 0;    // 渲染时计算的波形区高度
+
+    // ---- 渲染参数缓存（供 onTouchEvent 点击反算用） ----
+    private float lastPlayheadX = 0;
+    private float lastYOffset = 0;
+    private float lastKeyHeight = 0;
+
+    // ---- 触摸起点（区分拖动/点击） ----
+    private float downX, downY;
+    private boolean dragStarted = false;  // 是否已开始实际拖动（用于延迟激活冻结）
 
     // ---- 音名表 ----
     private static final String[] NOTE_NAMES = {
@@ -167,6 +244,25 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         keyBorderPaint.setStyle(Paint.Style.STROKE);
         keyBorderPaint.setStrokeWidth(1f);
 
+        // 波形画笔
+        waveformBarPaint.setStyle(Paint.Style.FILL);
+        waveformPlayheadPaint.setStyle(Paint.Style.FILL);
+
+        // 3D 写实琴键画笔
+        keyWhiteTopPaint.setColor(context.getColor(R.color.key_white_highlight));
+        keyWhiteTopPaint.setStyle(Paint.Style.FILL);
+        keyWhiteBotPaint.setColor(context.getColor(R.color.key_white_shadow));
+        keyWhiteBotPaint.setStyle(Paint.Style.FILL);
+        keyBlackTopPaint.setColor(context.getColor(R.color.key_black_highlight));
+        keyBlackTopPaint.setStyle(Paint.Style.FILL);
+        keyBlackBotPaint.setColor(context.getColor(R.color.key_black_shadow));
+        keyBlackBotPaint.setStyle(Paint.Style.FILL);
+        keyShadowPaint.setColor(0x66000000);
+        keyShadowPaint.setStyle(Paint.Style.FILL);
+        keyHighlightStrokePaint.setColor(colorAccentCyan);
+        keyHighlightStrokePaint.setStyle(Paint.Style.STROKE);
+        keyHighlightStrokePaint.setStrokeWidth(1.5f);
+
         // 交点标签画笔
         labelBgPaint.setColor(colorBgSurface);
         labelBgPaint.setStyle(Paint.Style.FILL);
@@ -186,20 +282,58 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 });
 
         // 拖动手势（横向=时间，纵向=音域）
+        // 录制模式：scrollX >= 0（不能拖到未来，实时录制无未来数据）
+        // 播放模式：scrollX 可为负（拖到未来），但 getViewPositionMs() 不超过 durationMs
         panDetector = new GestureDetector(context,
                 new GestureDetector.SimpleOnGestureListener() {
                     @Override
+                    public boolean onDown(MotionEvent e) {
+                        // 手指按下：取消正在进行的 fling / 回正动画
+                        if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+                        flingPending = false;
+                        cancelScrollAnimator();
+                        dragStarted = false;  // 重置，等首次 onScroll 才激活冻结
+                        return true;
+                    }
+                    @Override
                     public boolean onScroll(MotionEvent e1, MotionEvent e2,
                             float distanceX, float distanceY) {
-                        if (playbackMode) {
-                            scrollX += distanceX;
-                            scrollX = Math.max(0f, scrollX); // 不能拖到未来
+                        cancelScrollAnimator();
+                        if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+                        // 首次拖动：激活冻结（停止播放驱动叠加）
+                        if (!dragStarted) {
+                            dragStarted = true;
+                            activateFreeze();
                         }
+                        // 安卓标准 1:1 跟手滑动（fling 物理衰减交由 OverScroller 负责）
+                        scrollX -= distanceX;
+                        scrollX = clampScrollX(scrollX);
                         scrollY += distanceY;
-                        // 纵向边界钳制在 renderFrame 中处理
+                        return true;
+                    }
+                    @Override
+                    public boolean onFling(MotionEvent e1, MotionEvent e2,
+                            float velocityX, float velocityY) {
+                        // X/Y 两轴 fling 均生效，使用系统标准最小 fling 速度阈值
+                        if (!dragStarted) return false;  // 未拖动不触发 fling
+                        if (Math.abs(velocityX) < minFlingVelocity && Math.abs(velocityY) < minFlingVelocity) {
+                            return false;
+                        }
+                        cancelScrollAnimator();
+                        // 交由渲染线程启动 OverScroller.fling（保证单线程访问，避免数据竞争）
+                        // onScroll 中 scrollX -= distanceX、scrollY += distanceY；
+                        // GestureDetector velocityX 正=手指右移=看历史=scrollX 增大 → 直接传入；
+                        // velocityY 正=手指下移=scrollY 减小 → 取反保持方向一致
+                        pendingVX = velocityX;
+                        pendingVY = -velocityY;
+                        flingPending = true;
+                        // fling 期间冻结保持激活，由渲染线程 doFrame 驱动物理衰减
                         return true;
                     }
                 });
+        // OverScroller 标准物理阻尼：fling 用系统摩擦系数，X/Y 两轴通用
+        scroller = new OverScroller(context);
+        minFlingVelocity = ViewConfiguration.get(context).getScaledMinimumFlingVelocity();
     }
 
     // ==================== 公共 API ====================
@@ -212,6 +346,23 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         eventQueue.offer(ev);
     }
 
+    /**
+     * 直接批量设置事件列表（绕过容量为 256 的队列）。
+     * 用于播放模式一次性灌入完整会话事件，避免队列溢出丢事件。
+     */
+    public void setEventsDirectly(List<PitchEvent> events) {
+        eventQueue.clear();
+        synchronized (allEvents) {
+            allEvents.clear();
+            allEvents.addAll(events);
+        }
+        if (!events.isEmpty()) {
+            sessionStartMs = events.get(0).getTimeMs();
+        }
+        android.util.Log.i("PianoRollView",
+                "setEventsDirectly: " + events.size() + " events, firstTs=" + sessionStartMs);
+    }
+
     /** 清空所有事件（切换音源时调用）。 */
     public void clear() {
         eventQueue.clear();
@@ -221,6 +372,12 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         sessionStartMs = 0;
         scrollX = 0;
         scrollY = 0;
+        freezeActive = false;
+        freezeEndTimeMs = 0;
+        if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+        flingPending = false;
+        cancelScrollAnimator();
+        positionProvider = null;
     }
 
     /** 设置音域范围（MIDI 音符号）。 */
@@ -235,6 +392,12 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         if (!playback) {
             scrollX = 0; // 回到实时模式，重置横向偏移
         }
+        // 切换模式时清除冻结状态，避免残留
+        freezeActive = false;
+        freezeEndTimeMs = 0;
+        if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+        flingPending = false;
+        cancelScrollAnimator();
     }
 
     /** 设置播放头位置（ms，0 起始），由 Activity 50ms 轮询调用。 */
@@ -242,9 +405,14 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         this.playbackPositionMs = ms;
     }
 
-    /** 重置横向拖动偏移（切到播放头位置时调用）。 */
+    /** 重置横向拖动偏移（切到播放头位置 / seek 跳转时调用）。同时清除冻结状态。 */
     public void resetScrollX() {
         scrollX = 0;
+        freezeActive = false;
+        freezeEndTimeMs = 0;
+        if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+        flingPending = false;
+        cancelScrollAnimator();
     }
 
     /** 设置当前高亮琴键（-1 表示无高亮）。 */
@@ -252,26 +420,240 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         this.highlightMidi = midi;
     }
 
+    /** 设置手动按键持续高亮（-1 表示无高亮，按其他键时更新）。 */
+    public void setSustainedHighlight(int midi) {
+        this.sustainedHighlightMidi = midi;
+    }
+
+    /** 设置缩放比例（0.5~2.0，影响行高）。 */
+    public void setScale(float s) {
+        this.scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, s));
+    }
+
+    /** 设置松手后冻结延迟（ms，0~3000）。 */
+    public void setFreezeDelayMs(long ms) {
+        this.freezeDelayMs = Math.max(0, ms);
+    }
+
     /** 设置滚动速度（px/s）。 */
     public void setScrollSpeed(float pxPerSec) {
         this.pxPerSec = pxPerSec;
     }
 
+    /** 设置音频总时长（ms），用于播放模式拖动边界钳制。 */
+    public void setDurationMs(long ms) {
+        this.durationMs = ms;
+    }
+
+    /** 钳制 scrollX：录制模式 >= 0；播放模式允许负值但不超过 durationMs。 */
+    private float clampScrollX(float x) {
+        if (playbackMode && durationMs > 0 && pxPerSec > 0) {
+            // getViewPositionMs() = playbackPositionMs - scrollX/pxPerSec*1000
+            // 要求 getViewPositionMs() <= durationMs
+            // → scrollX >= (playbackPositionMs - durationMs) * pxPerSec / 1000
+            float minScrollX = (playbackPositionMs - durationMs) * pxPerSec / 1000f;
+            return Math.max(minScrollX, x);
+        }
+        // 录制模式：不能拖到未来
+        return Math.max(0f, x);
+    }
+
+    /** 取消正在进行的松手回正动画。 */
+    private void cancelScrollAnimator() {
+        if (scrollAnimator != null && scrollAnimator.isRunning()) {
+            scrollAnimator.cancel();
+        }
+    }
+
+    /** 录制模式松手后平滑动画将 scrollX 归零（~300ms）。 */
+    private void animateScrollXToZero() {
+        cancelScrollAnimator();
+        if (Math.abs(scrollX) < 1f) {
+            scrollX = 0f;
+            return;
+        }
+        scrollAnimator = ValueAnimator.ofFloat(scrollX, 0f);
+        scrollAnimator.setDuration(300);
+        scrollAnimator.addUpdateListener(a -> scrollX = (float) a.getAnimatedValue());
+        scrollAnimator.start();
+    }
+
+    /**
+     * 启动 OverScroller fling（仅在渲染线程调用，保证单线程访问）。
+     * X 边界与 clampScrollX 一致；Y 边界由音域总高与可视区推导。
+     */
+    private void startFling(float vx, float vy) {
+        if (scroller == null) return;
+        int h = getHeight();
+        float waveformHeight = h * 0.15f;
+        float s = scale;
+        int numKeys = midiHi - midiLo + 1;
+        float keyHeight = baseKeyHeight * s;
+        float totalH = numKeys * keyHeight;
+
+        int sx = Math.round(scrollX);
+        int sy = Math.round(scrollY);
+
+        // X 边界：播放模式 [playbackPos-dur, playbackPos]；录制模式 [0, 会话时长]
+        int minX, maxX;
+        if (playbackMode && durationMs > 0 && pxPerSec > 0) {
+            minX = Math.round((playbackPositionMs - durationMs) * pxPerSec / 1000f);
+            maxX = Math.round(playbackPositionMs * pxPerSec / 1000f);
+        } else {
+            minX = 0;
+            maxX = Math.round(getLiveRefMs() * pxPerSec / 1000f);
+        }
+        if (maxX < minX) maxX = minX;
+
+        // Y 边界：内容高于可视区时允许在 [base-maxYOffset, base-minYOffset] 滚动
+        int minY, maxY;
+        if (totalH > h - waveformHeight) {
+            float base = (h - waveformHeight - totalH) / 2f + waveformHeight;
+            float maxYOffset = labelWidth + waveformHeight;
+            float minYOffset = h - totalH - labelWidth;
+            minY = Math.round(base - maxYOffset);
+            maxY = Math.round(base - minYOffset);
+        } else {
+            minY = 0;
+            maxY = 0;
+        }
+        if (maxY < minY) maxY = minY;
+
+        scroller.fling(sx, sy, (int) vx, (int) vy, minX, maxX, minY, maxY, 0, 0);
+    }
+
+    // ==================== 拖动冻结（停止播放驱动叠加） ====================
+
+    /**
+     * 激活冻结：手指按下时调用。冻结后 getViewPositionMs 使用固定参考时间，
+     * 不再随 playbackPositionMs / 最新事件时间 变化，曲线仅由 scrollX 控制移动。
+     */
+    private void activateFreeze() {
+        if (freezeActive) return;
+        freezeActive = true;
+        frozenRefMs = getLiveRefMs();
+        freezeEndTimeMs = 0;
+    }
+
+    /**
+     * 停止交互后的冻结处理：
+     * - 播放模式：设置 1s 延迟，到期后恢复播放驱动（让用户有时间点击跳转）
+     * - 录制模式：立即解除冻结 + 松手回正动画
+     */
+    private void onInteractionEnd() {
+        boolean flinging = scroller != null && !scroller.isFinished();
+        if (!freezeActive && !flinging) return;
+        if (flinging) {
+            // fling 还在继续，等渲染线程物理衰减完再处理
+            return;
+        }
+        freezeActive = false;
+        if (playbackMode) {
+            // 播放模式：1s 延迟冻结，避免用户准备点击跳转时曲线被播放驱动移动
+            freezeEndTimeMs = SystemClock.uptimeMillis() + freezeDelayMs;
+        } else {
+            // 录制模式：立即解除冻结，松手回正到当前录制位置
+            freezeEndTimeMs = 0;
+            animateScrollXToZero();
+        }
+    }
+
+    /** 判断当前是否处于冻结状态（交互中或延迟期内）。 */
+    private boolean isFrozen() {
+        return freezeActive
+                || SystemClock.uptimeMillis() < freezeEndTimeMs
+                || (scroller != null && !scroller.isFinished());
+    }
+
+    /** 获取实时参考时间（未冻结时使用）。 */
+    private long getLiveRefMs() {
+        if (playbackMode) {
+            // 120fps：优先从 positionProvider 拉取最新播放位置
+            if (positionProvider != null) {
+                return Math.max(0, positionProvider.getAsLong());
+            }
+            return Math.max(0, playbackPositionMs);
+        }
+        if (allEvents.isEmpty()) return 0;
+        return allEvents.get(allEvents.size() - 1).getTimeMs();
+    }
+
+    // ==================== 120fps 位置拉取 ====================
+
+    /**
+     * 设置播放位置提供者（渲染线程每帧调用以获取最新播放位置）。
+     * 传入 playbackEngine::getPositionMs 可实现 120fps 位置更新，无需依赖主线程轮询。
+     */
+    public void setPositionProvider(LongSupplier provider) {
+        this.positionProvider = provider;
+    }
+
     /** 获取播放头所指时间（ms，0 起始）。 */
     public long getViewPositionMs() {
         long scrolled = (long) (scrollX / pxPerSec * 1000);
-        if (playbackMode) {
-            return Math.max(0, playbackPositionMs - scrolled);
+        long ref;
+        if (isFrozen()) {
+            // 冻结期间：使用固定参考时间，曲线仅由 scrollX 控制
+            ref = frozenRefMs;
+        } else {
+            ref = getLiveRefMs();
         }
-        if (allEvents.isEmpty()) return 0;
-        long latest = allEvents.get(allEvents.size() - 1).getTimeMs();
-        return Math.max(0, latest - scrolled);
+        return Math.max(0, ref - scrolled);
     }
 
     /** 获取会话总时长（ms）。 */
     public long getSessionDurationMs() {
         if (allEvents.isEmpty()) return 0;
         return allEvents.get(allEvents.size() - 1).getTimeMs() - sessionStartMs;
+    }
+
+    /** 设置波形数据：从 WAV 文件提取降采样峰值。 */
+    public void setWaveform(File wavFile) {
+        if (wavFile == null || !wavFile.exists()) {
+            waveformPeaks = null;
+            waveformDurationMs = 0;
+            return;
+        }
+        try (FileInputStream fis = new FileInputStream(wavFile)) {
+            // 跳过 44 字节 WAV header
+            byte[] header = new byte[44];
+            fis.read(header);
+            // 读取剩余 PCM16 数据
+            long dataBytes = wavFile.length() - 44;
+            if (dataBytes <= 0) { waveformPeaks = null; return; }
+            int numSamples = (int)(dataBytes / 2);
+            // 降采样到约 400 个峰值
+            int targetPeaks = 400;
+            int samplesPerPeak = Math.max(1, numSamples / targetPeaks);
+            int numPeaks = numSamples / samplesPerPeak;
+            float[] peaks = new float[numPeaks];
+            byte[] buf = new byte[samplesPerPeak * 2];
+            float maxPeak = 0.0001f;
+            for (int i = 0; i < numPeaks; i++) {
+                int n = fis.read(buf);
+                if (n < buf.length) break;
+                float maxAbs = 0;
+                for (int j = 0; j < samplesPerPeak; j++) {
+                    short s = (short)((buf[j*2+1] << 8) | (buf[j*2] & 0xFF));
+                    float v = Math.abs(s / 32768f);
+                    if (v > maxAbs) maxAbs = v;
+                }
+                peaks[i] = maxAbs;
+                if (maxAbs > maxPeak) maxPeak = maxAbs;
+            }
+            // 归一化
+            for (int i = 0; i < peaks.length; i++) peaks[i] /= maxPeak;
+            waveformPeaks = peaks;
+            waveformDurationMs = numSamples * 1000L / 44100;
+        } catch (IOException e) {
+            waveformPeaks = null;
+        }
+    }
+
+    /** 清空波形数据。 */
+    public void clearWaveform() {
+        waveformPeaks = null;
+        waveformDurationMs = 0;
     }
 
     // ==================== SurfaceHolder.Callback ====================
@@ -291,29 +673,58 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         stopRender();
     }
 
-    // ==================== 渲染线程 ====================
+    // ==================== 渲染线程（Choreographer 对齐 vsync） ====================
 
-    private void startRender() {
-        running = true;
-        renderThread = new Thread(this::renderLoop, "PianoRollRender");
-        renderThread.start();
-    }
-
-    private void stopRender() {
-        running = false;
-        if (renderThread != null) {
-            try {
-                renderThread.join(1000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
-    private void renderLoop() {
-        while (running) {
+    /**
+     * 渲染回调：每帧由 Choreographer 在 vsync 信号到达时触发，
+     * 自动对齐屏幕刷新率（60Hz/90Hz/120Hz），避免 Thread.sleep 导致的卡顿与功耗浪费。
+     * 注意：Choreographer.getInstance() 必须在 renderThread 上调用，
+     * 才能绑定到该线程的 Looper。
+     */
+    private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (!running) return;
             // 排空事件队列 → 存入完整事件列表
             drainQueue();
+            // 120fps 位置拉取：每帧从 PlaybackEngine 获取最新播放位置，
+            // 不依赖主线程 8ms 轮询，确保曲线/钢琴键位置以 vsync 帧率更新
+            if (positionProvider != null && playbackMode && !isFrozen()) {
+                playbackPositionMs = Math.max(0, positionProvider.getAsLong());
+            }
+            // 解冻瞬间检测：上一帧冻结，本帧已解冻 → 强制 scrollX=0 消除偏移
+            // 原因：冻结期间 getViewPositionMs 基于 frozenRefMs，解冻后切换到 liveRefMs
+            //       两者差异导致曲线偏移；强制 scrollX=0 让曲线立即对齐当前播放位置
+            boolean nowFrozen = isFrozen();
+            if (wasFrozen && !nowFrozen) {
+                scrollX = 0f;
+                if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+                cancelScrollAnimator();
+            }
+            wasFrozen = nowFrozen;
+            // fling 物理衰减：OverScroller 标准阻尼，渲染线程每帧推进
+            if (flingPending) {
+                flingPending = false;
+                if (scroller != null) {
+                    scroller.abortAnimation();
+                    startFling(pendingVX, pendingVY);
+                }
+            }
+            if (scroller != null && !scroller.isFinished()) {
+                scroller.computeScrollOffset();
+                scrollX = scroller.getCurrX();
+                scrollY = scroller.getCurrY();
+                // 安全钳制（边界与 clampScrollX 一致；越界则终止 fling）
+                float cx = clampScrollX(scrollX);
+                if (cx != scrollX) {
+                    scrollX = cx;
+                    scroller.forceFinished(true);
+                }
+                if (scroller.isFinished()) {
+                    // fling 结束 → 触发交互结束处理（1s 延迟 / 回正动画）
+                    onInteractionEnd();
+                }
+            }
             // 绘制
             SurfaceHolder holder = getHolder();
             Canvas c = null;
@@ -329,12 +740,37 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                     try { holder.unlockCanvasAndPost(c); } catch (Exception ignored) { }
                 }
             }
+            // 继续请求下一帧 vsync 对齐（Android 标准做法）
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    private void startRender() {
+        running = true;
+        // 使用 HandlerThread 提供 Looper，Choreographer 需要线程本地 Looper
+        renderThread = new HandlerThread("PianoRollRender");
+        renderThread.start();
+        renderHandler = new Handler(renderThread.getLooper());
+        // 在渲染线程上注册 Choreographer 回调（绑定到该线程）
+        renderHandler.post(() -> Choreographer.getInstance().postFrameCallback(frameCallback));
+    }
+
+    private void stopRender() {
+        running = false;
+        // 在渲染线程上注销回调，避免线程安全风险
+        if (renderHandler != null) {
+            renderHandler.post(() -> Choreographer.getInstance().removeFrameCallback(frameCallback));
+        }
+        if (renderThread != null) {
+            renderThread.quitSafely();
             try {
-                Thread.sleep(FPS_SLEEP_MS);
+                renderThread.join(1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+            renderThread = null;
         }
+        renderHandler = null;
     }
 
     /** 排空事件队列，存入完整事件列表。 */
@@ -352,6 +788,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private void renderFrame(Canvas c) {
         int w = c.getWidth();
         int h = c.getHeight();
+        float waveformHeight = h * 0.15f;
+        this.waveformHeight = waveformHeight;  // 缓存供 onTouchEvent 使用
         float s = scale;
         int lo = midiLo;
         int hi = midiHi;
@@ -361,90 +799,210 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         // 1. 背景
         c.drawRect(0, 0, w, h, bgPaint);
 
-        // 2. 音域行 + 标签（含纵向拖动偏移）
+        // 2. 音域计算（含纵向拖动偏移）
         float keyHeight = baseKeyHeight * s;
         float totalH = numKeys * keyHeight;
         // 纵向拖动：scrollY 正值向下拖 → 显示更高音
-        float yOffset = (h - totalH) / 2f - scrollY;
+        float yOffset = (h - waveformHeight - totalH) / 2f - scrollY + waveformHeight;
         // 钳制纵向边界
         float minYOffset = h - totalH - labelWidth;  // 最低可拖到显示底部音
-        float maxYOffset = labelWidth;                 // 最高可拖到显示顶部音
-        if (totalH <= h) {
-            yOffset = (h - totalH) / 2f;  // 内容比屏幕小，居中不拖
+        float maxYOffset = labelWidth + waveformHeight;  // 最高可拖到显示顶部音
+        if (totalH <= h - waveformHeight) {
+            yOffset = (h - waveformHeight - totalH) / 2f + waveformHeight;  // 内容比屏幕小，居中不拖
         } else {
             yOffset = Math.max(minYOffset, Math.min(maxYOffset, yOffset));
         }
 
+        // 3. 音高线（仅自然音 C/D/E/F/G/A/B，隐藏升号）+ 右侧小字体国际谱音高
+        //    对数刻度：等半音间距（MIDI 等分），符合音乐标准
+        //    持续高亮时：对应音高线（含隐藏的黑键线）以琥珀色显示
+        float density = getResources().getDisplayMetrics().density;
+        // 保存 gridPaint 原始颜色
+        int origGridColor = gridPaint.getColor();
+        float origGridWidth = gridPaint.getStrokeWidth();
+        for (int i = 0; i < numKeys; i++) {
+            int midi = hi - i; // 高音在顶部
+            boolean isBlack = isBlackKey(midi);
+            boolean isSustained = (midi == sustainedHighlightMidi);
+            // 隐藏升号：除非当前为持续高亮键（黑键被按下时临时显示其音高线）
+            if (isBlack && !isSustained) continue;
+            float y = yOffset + i * keyHeight + keyHeight / 2f;  // 行中心
+            if (y < 0 || y > h) continue;
+            // 持续高亮：琥珀色加粗线；普通：默认细灰线
+            if (isSustained) {
+                gridPaint.setColor(colorAccentAmber);
+                gridPaint.setStrokeWidth(2f);
+                gridPaint.setAlpha(180);
+            } else {
+                gridPaint.setColor(origGridColor);
+                gridPaint.setStrokeWidth(origGridWidth);
+                gridPaint.setAlpha(255);
+            }
+            c.drawLine(labelWidth, y, w, y, gridPaint);
+            gridPaint.setAlpha(255);  // 恢复 alpha
+            // 右侧小字体国际谱音高（如 C4）
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            labelTextPaint.setTextAlign(Paint.Align.RIGHT);
+            labelTextPaint.setTextSize(textSize * 0.8f);
+            // 持续高亮：琥珀色音名
+            int origTextColor = labelTextPaint.getColor();
+            if (isSustained) {
+                labelTextPaint.setColor(colorAccentAmber);
+            }
+            float labelY = y - (labelTextPaint.ascent() + labelTextPaint.descent()) / 2f;
+            c.drawText(noteName, w - 6f * density, labelY, labelTextPaint);
+            labelTextPaint.setColor(origTextColor);  // 恢复
+            labelTextPaint.setTextSize(textSize);  // 恢复
+        }
+        // 恢复 gridPaint 原始状态
+        gridPaint.setColor(origGridColor);
+        gridPaint.setStrokeWidth(origGridWidth);
+        gridPaint.setAlpha(255);
+
+        // 4. 游标位置（左侧 ~20%，给未来曲线留出右侧滚动空间）
+        float playheadX = labelWidth + (w - labelWidth) * 0.2f;
+
+        // 5. 视图参考时间：统一用 getViewPositionMs()，自动适配录制/播放/暂停/拖动
+        //    - 录制模式：参考 = 最后事件时间 - 拖动偏移，新事件精准出现在定位轴
+        //    - 播放模式：参考 = 播放头位置 - 拖动偏移，未来曲线从右侧屏幕外滚入
+        long viewLatestMs = getViewPositionMs();
+
+        // 6. 纵向时间网格（每 1s 一条，从波形下方开始，避免覆盖波形）
+        for (long dt = -30000; dt <= 30000; dt += 1000) {
+            float x = playheadX - dt * pxPerMs;
+            if (x >= labelWidth && x <= w) {
+                c.drawLine(x, waveformHeight, x, h, gridPaint);
+            }
+        }
+
+        // 7. 绘制音高曲线（在背景和音高线之上）
+        drawCurve(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs, w);
+
+        // 8. 游标（定位轴）—— 在音高曲线上，但在音频波形图下
+        c.drawRect(playheadX - 8f, waveformHeight, playheadX + 8f, h, glowPaint);     // 辉光
+        c.drawRect(playheadX - 1f, waveformHeight, playheadX + 1f, h, playheadPaint); // 主线
+
+        // 9. 播放头交点音高标签
+        drawIntersectionLabel(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs);
+
+        // 10. 顶部音频波形图（固定上侧，在定位轴之上、钢琴键之下）
+        drawWaveform(c, w, waveformHeight);
+
+        // 11. 钢琴键（最顶层，在音高曲线和音频波形之上；左侧键栏全高覆盖波形左侧）
+        c.drawRect(0, 0, labelWidth, h, bgPaint);  // 键栏背景（覆盖波形左侧）
+        drawPianoKeys(c, h, hi, numKeys, keyHeight, yOffset, density);
+
+        // 12. 缓存渲染参数供 onTouchEvent 点击反算用
+        lastPlayheadX = playheadX;
+        lastYOffset = yOffset;
+        lastKeyHeight = keyHeight;
+    }
+
+    /**
+     * 绘制左侧钢琴键（最顶层，覆盖波形左侧）。
+     * 白键全高全宽；黑键高度 70% 居中跨行（上下各留 15% 由两侧白键填补），左对齐 60% 宽。
+     * 高亮：highlightMidi=青色（播放跟踪），sustainedHighlightMidi=琥珀色（手动按键，直到按其他键）。
+     */
+    private void drawPianoKeys(Canvas c, int h, int hi, int numKeys,
+            float keyHeight, float yOffset, float density) {
+        float corner = 2f * density;
+        // 先画所有白键（全高全宽，自然填补黑键上下空隙）
         for (int i = 0; i < numKeys; i++) {
             int midi = hi - i; // 高音在顶部
             float y = yOffset + i * keyHeight;
             if (y + keyHeight < 0 || y > h) continue; // 裁剪不可见行
-            // 行背景（整宽，作为卷帘底色）
-            c.drawRect(0, y, w, y + keyHeight, isBlackKey(midi) ? rowBlackPaint : rowWhitePaint);
-            // 左侧钢琴键条
-            if (isBlackKey(midi)) {
-                // 黑键：60% 宽，右对齐
-                c.drawRect(labelWidth * 0.4f, y, labelWidth, y + keyHeight, keyBlackPaint);
-            } else {
-                // 白键：全宽
-                c.drawRect(0, y, labelWidth, y + keyHeight, keyWhitePaint);
+            if (isBlackKey(midi)) continue; // 黑键稍后画
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
+            // 白键：全宽，渐变填充
+            LinearGradient wgGrad = new LinearGradient(0, y, 0, y + keyHeight,
+                    getContext().getColor(R.color.key_white_highlight),
+                    getContext().getColor(R.color.key_white), Shader.TileMode.CLAMP);
+            keyWhitePaint.setShader(wgGrad);
+            c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyWhitePaint);
+            keyWhitePaint.setShader(null);
+            c.drawRect(0, y + keyHeight - 2f, labelWidth, y + keyHeight, keyWhiteBotPaint);
+            labelPaint.setTextAlign(Paint.Align.RIGHT);
+            labelPaint.setColor(getContext().getColor(R.color.key_black_shadow));
+            c.drawText(noteName, labelWidth - 8f, textY, labelPaint);
+            labelPaint.setColor(colorTextSecondary); // 恢复原色
+            // 持续高亮（琥珀色，手动按键）：描边 + 半透明填充
+            if (midi == sustainedHighlightMidi) {
+                keyHighlightPaint.setColor(colorAccentAmber);
+                keyHighlightPaint.setAlpha(70);
+                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightPaint);
+                keyHighlightPaint.setAlpha(255);
+                keyHighlightStrokePaint.setColor(colorAccentAmber);
+                keyHighlightStrokePaint.setStrokeWidth(2f);
+                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
+                keyHighlightStrokePaint.setColor(colorAccentCyan);
+                keyHighlightStrokePaint.setStrokeWidth(1.5f); // 恢复
             }
-            // 当前音高琴键高亮
-            if (midi == highlightMidi) {
-                keyHighlightPaint.setAlpha(80);
-                c.drawRect(0, y, labelWidth, y + keyHeight, keyHighlightPaint);
+            // 播放跟踪高亮（青色）：仅描边
+            if (midi == highlightMidi && midi != sustainedHighlightMidi) {
+                keyHighlightStrokePaint.setAlpha(60);
+                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
+                keyHighlightStrokePaint.setAlpha(255);
+                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
             }
-            // 键条边框
             c.drawRect(0, y, labelWidth, y + keyHeight, keyBorderPaint);
-            // C 键标注八度文字
-            if (midi % 12 == 0) {
-                String name = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
-                float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
-                c.drawText(name, labelWidth - 8f, textY, labelPaint);
-            }
         }
-
-        // 3. 横向行间线
-        for (int i = 0; i <= numKeys; i++) {
+        // 再画所有黑键（嵌进两个白键之间，高度 70% 居中跨行）
+        for (int i = 0; i < numKeys; i++) {
+            int midi = hi - i;
             float y = yOffset + i * keyHeight;
-            if (y < 0 || y > h) continue;
-            c.drawLine(0, y, w, y, gridPaint);
-        }
-
-        // 4. 游标位置（右侧固定）
-        float playheadX = w - playheadInset;
-
-        // 5. 纵向时间网格（每 1s 一条）
-        long referenceMs;
-        if (playbackMode) {
-            referenceMs = Math.max(0, playbackPositionMs - (long)(scrollX / pxPerMs));
-        } else {
-            synchronized (allEvents) {
-                referenceMs = allEvents.isEmpty() ? 0 : allEvents.get(allEvents.size() - 1).getTimeMs();
+            if (y + keyHeight < 0 || y > h) continue;
+            if (!isBlackKey(midi)) continue;
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            // 黑键高度 70%，垂直居中（上下各留 15% 白键填充）
+            float bkH = keyHeight * 0.7f;
+            float bkY = y + (keyHeight - bkH) / 2f;
+            float bkW = labelWidth * 0.6f;
+            float bkX = 0f;
+            float textY = bkY + bkH / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
+            // 投影
+            c.drawRect(bkX, bkY + bkH - 1f, bkX + bkW, bkY + bkH + 2f, keyShadowPaint);
+            // 3D 渐变
+            LinearGradient bgGrad = new LinearGradient(0, bkY, 0, bkY + bkH,
+                    new int[]{getContext().getColor(R.color.key_black_highlight),
+                              getContext().getColor(R.color.key_black),
+                              getContext().getColor(R.color.key_black_shadow)},
+                    new float[]{0f, 0.3f, 1f}, Shader.TileMode.CLAMP);
+            keyBlackPaint.setShader(bgGrad);
+            c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyBlackPaint);
+            keyBlackPaint.setShader(null);
+            labelTextPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(noteName, 6f * density, textY, labelTextPaint);
+            // 持续高亮（琥珀色，手动按键）
+            if (midi == sustainedHighlightMidi) {
+                keyHighlightPaint.setColor(colorAccentAmber);
+                keyHighlightPaint.setAlpha(70);
+                c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightPaint);
+                keyHighlightPaint.setAlpha(255);
+                keyHighlightStrokePaint.setColor(colorAccentAmber);
+                keyHighlightStrokePaint.setStrokeWidth(2f);
+                c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightStrokePaint);
+                keyHighlightStrokePaint.setColor(colorAccentCyan);
+                keyHighlightStrokePaint.setStrokeWidth(1.5f); // 恢复
+            }
+            // 播放跟踪高亮（青色）
+            if (midi == highlightMidi && midi != sustainedHighlightMidi) {
+                keyHighlightStrokePaint.setAlpha(60);
+                c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightStrokePaint);
+                keyHighlightStrokePaint.setAlpha(255);
+                c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightStrokePaint);
             }
         }
-        long viewLatestMs = referenceMs;
-        for (long dt = 0; dt <= 30000; dt += 1000) {
-            float x = playheadX - dt * pxPerMs;
-            if (x >= labelWidth) {
-                c.drawLine(x, 0, x, h, gridPaint);
-            }
-        }
-
-        // 6. 绘制音高曲线
-        drawCurve(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs);
-
-        // 7. 游标（固定右侧）
-        c.drawRect(playheadX - 8f, 0, playheadX + 8f, h, glowPaint);     // 辉光
-        c.drawRect(playheadX - 1f, 0, playheadX + 1f, h, playheadPaint); // 主线
-
-        // 8. 播放头交点音高标签
-        drawIntersectionLabel(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs);
     }
 
-    /** 绘制音高曲线：相邻 voiced 点直线连接，未发声段断开。 */
+    /**
+     * 绘制音高曲线：相邻 voiced 点直线连接，未发声段断开。
+     *
+     * @param screenW 屏幕宽度，用于控制曲线右侧可视边界
+     *               （播放模式下曲线可延伸到屏幕右侧，呈现"从右侧滚入"效果）
+     */
     private void drawCurve(Canvas c, float playheadX, float yOffset,
-            float keyHeight, int lo, int hi, float pxPerMs, long viewLatestMs) {
+            float keyHeight, int lo, int hi, float pxPerMs, long viewLatestMs, int screenW) {
         curvePath.reset();
         boolean pathStarted = false;
         float prevX = 0, prevY = 0;
@@ -453,11 +1011,16 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         synchronized (allEvents) {
             snapshot = new ArrayList<>(allEvents);
         }
+        int voicedCount = 0;
+
+        // 可视边界：左侧不超过琴键标签，右侧延伸到屏幕宽度（允许未来曲线滚入）
+        float xMin = labelWidth - 50;
+        float xMax = screenW + 50;
 
         for (PitchEvent ev : snapshot) {
             long t = ev.getTimeMs();
             float x = playheadX - (viewLatestMs - t) * pxPerMs;
-            if (x < labelWidth - 50 || x > playheadX + 50) {
+            if (x < xMin || x > xMax) {
                 if (pathStarted) {
                     // 超出可视范围，绘制已有路径
                     curvePaint.setColor(colorAccentCyan);
@@ -497,6 +1060,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             } else {
                 curvePath.lineTo(x, y);
             }
+            voicedCount++;
             prevX = x;
             prevY = y;
         }
@@ -550,12 +1114,112 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 labelTextPaint);
     }
 
+    /** 绘制顶部波形概览条。 */
+    private void drawWaveform(Canvas c, int w, float waveformHeight) {
+        // 背景
+        c.drawRect(0, 0, w, waveformHeight, rowWhitePaint); // 用 bg_surface 色
+        // 波形数据
+        if (waveformPeaks != null && waveformPeaks.length > 0) {
+            float barW = (float) w / waveformPeaks.length;
+            float midY = waveformHeight / 2f;
+            float maxH = waveformHeight * 0.9f;
+            waveformBarPaint.setColor(getResources().getColor(R.color.waveform_bar));
+            for (int i = 0; i < waveformPeaks.length; i++) {
+                float barH = waveformPeaks[i] * maxH;
+                float x = i * barW;
+                c.drawRect(x, midY - barH / 2f, x + barW - 0.5f, midY + barH / 2f, waveformBarPaint);
+            }
+        }
+        // 播放头竖线
+        if (waveformDurationMs > 0) {
+            float progress = (float)(playbackPositionMs % waveformDurationMs) / waveformDurationMs;
+            float playheadWaveX = progress * w;
+            waveformPlayheadPaint.setColor(getResources().getColor(R.color.waveform_playhead));
+            c.drawRect(playheadWaveX - 1f, 0, playheadWaveX + 1f, waveformHeight, waveformPlayheadPaint);
+        }
+        // 分隔线
+        c.drawLine(0, waveformHeight, w, waveformHeight, gridPaint);
+    }
+
     // ==================== 触摸 ====================
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         scaleDetector.onTouchEvent(event);
         panDetector.onTouchEvent(event);
+
+        // 点击检测：按下记录起点，抬起时位移 < 阈值视为点击
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            downX = event.getX();
+            downY = event.getY();
+            // 波形区与琴键区点击不参与拖动/缩放
+            if (downY < waveformHeight && waveformPeaks != null && waveformDurationMs > 0) {
+                return true;
+            }
+            if (downX < labelWidth) {
+                return true; // 琴键区，等待 ACTION_UP 处理
+            }
+        } else if (event.getAction() == MotionEvent.ACTION_CANCEL) {
+            // 触摸被系统取消（如父 View 拦截）：结束交互，清除冻结
+            onInteractionEnd();
+            return true;
+        } else if (event.getAction() == MotionEvent.ACTION_UP) {
+            float ex = event.getX();
+            float ey = event.getY();
+
+            // 1) 波形区 → 区分录制/播放模式
+            if (ey < waveformHeight && waveformPeaks != null && waveformDurationMs > 0) {
+                if (!playbackMode) {
+                    // 录制模式：不允许跳转，结束交互（触发冻结解除 + 回正）
+                    onInteractionEnd();
+                } else if (tapListener != null) {
+                    // 播放模式：按 X 比例反算时间，定位播放
+                    long tapMs = (long) ((ex / getWidth()) * waveformDurationMs);
+                    tapListener.onTap(tapMs, -1f);
+                }
+                return true;
+            }
+
+            // 2) 琴键区点击 → 播放对应标准钢琴音色 + 持续高亮（所有模式均生效）
+            if (ex < labelWidth && keyListener != null) {
+                // 反算 y 对应的 MIDI 音符号
+                if (lastKeyHeight > 0) {
+                    int rowIdx = Math.round((ey - lastYOffset) / lastKeyHeight);
+                    int midi = midiHi - rowIdx;
+                    if (midi >= midiLo && midi <= midiHi) {
+                        // 设置持续高亮（按其他键时自动切换）
+                        sustainedHighlightMidi = midi;
+                        keyListener.onPianoKey(midi);
+                    }
+                }
+                // 琴键区点击也要结束交互（解除冻结）
+                onInteractionEnd();
+                return true;
+            }
+
+            // 3) 曲线区 → 区分录制/播放模式
+            if (!playbackMode) {
+                // 录制模式：无未来时间，不允许通过定位轴跳转；
+                // 拖动可正常进行，松手后结束交互（冻结解除 + 平滑回正）
+                onInteractionEnd();
+            } else {
+                // 播放模式：仅当判定为点击（位移 < 20px）时才触发跳转；
+                // 拖动后松手不做 seek，保留用户查看的位置
+                float dx = Math.abs(ex - downX);
+                float dy = Math.abs(ey - downY);
+                if (dx < 20f && dy < 20f && tapListener != null) {
+                    float pxPerMs = pxPerSec / 1000f;
+                    long tapTimeMs = getViewPositionMs()
+                            + (long) ((lastPlayheadX - ex) / pxPerMs);
+                    float midiFloat = midiHi - (ey - lastYOffset) / lastKeyHeight;
+                    tapListener.onTap(tapTimeMs, midiFloat);
+                } else {
+                    // 拖动结束：触发冻结延迟（1s 后恢复播放驱动）
+                    onInteractionEnd();
+                }
+            }
+        }
+
         return true;
     }
 

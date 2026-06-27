@@ -10,4 +10,6 @@
     <string name="notif_title_mic">正在采集麦克风</string>
     <string name="notif_text_mic">点击返回音高测试</string>
     <string name="register_placeholder">声区分析：待接入</string>
+    <string name="recording_hint">录制中…</string>
+    <string name="recording_disabled_hint">导入文件不支持录制</string>
 </resources>

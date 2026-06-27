@@ -57,6 +57,23 @@ public class AudioCacheManager {
         }
     }
 
+    /** 以追加模式打开已有 WAV 文件（定位后继续录制）。已有 PCM 字节数 = 文件长度 - 44 header。 */
+    public void resumeCache(File existingFile) {
+        stopCache();
+        this.currentFile = existingFile;
+        try {
+            long existingPcmBytes = existingFile.length() - HEADER_SIZE;
+            this.totalPcmBytes = Math.max(0, existingPcmBytes);
+            fos = new FileOutputStream(existingFile, true);
+            caching = true;
+            Log.i(TAG, "追加缓存: " + existingFile.getAbsolutePath()
+                    + " (已有 " + totalPcmBytes + " PCM 字节)");
+        } catch (IOException e) {
+            Log.e(TAG, "追加模式打开缓存文件失败", e);
+            caching = false;
+        }
+    }
+
     /** 追加写入 PCM float 帧（自动转 PCM16）。 */
     public void writeFrames(float[] pcm) {
         if (!caching || fos == null) return;

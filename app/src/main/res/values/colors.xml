@@ -15,6 +15,14 @@
     <!-- 钢琴键 -->
     <color name="key_white">#C9D1D9</color>
     <color name="key_black">#2A3038</color>
+    <color name="key_white_highlight">#F0F4F8</color>
+    <color name="key_white_shadow">#9099A5</color>
+    <color name="key_black_highlight">#5A6068</color>
+    <color name="key_black_shadow">#0D1117</color>
+
+    <!-- 波形 -->
+    <color name="waveform_bar">#5538E1C3</color>
+    <color name="waveform_playhead">#F2A65A</color>
 
     <color name="ic_launcher_background">#0E1116</color>
     <color name="black">#FF000000</color>

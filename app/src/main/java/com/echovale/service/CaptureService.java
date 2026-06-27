@@ -54,6 +54,9 @@ public class CaptureService extends Service {
     /** Activity 设置的人声过滤配置。 */
     public static volatile VoiceFilterConfig voiceFilterConfig;
 
+    /** 时间偏移 ms：定位后继续录制时，使新事件时间戳从截断点开始累加。 */
+    public static volatile long startTimeOffsetMs = 0;
+
     /** 人声过滤配置值对象。 */
     public static class VoiceFilterConfig {
         public final boolean enabled;
@@ -188,11 +191,12 @@ public class CaptureService extends Service {
             public SourceKind kind() { return rawSource.kind(); }
         };
 
+        final long startTimeMs = SystemClock.elapsedRealtime();
         pipe = new PitchPipeline(
                 filteredSource,
                 new NoOpClassifier(),
                 s,
-                SystemClock::elapsedRealtime,
+                () -> SystemClock.elapsedRealtime() - startTimeMs + startTimeOffsetMs,
                 new MedianPitchSmoother(0.9, 5),
                 new OctaveConsistencyFilter(),
                 new OneEuroPitchSmoother(1.0, 0.05));

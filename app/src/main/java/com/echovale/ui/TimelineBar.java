@@ -20,17 +20,24 @@ public class TimelineBar extends View {
     private final Paint progressPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint playBtnPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint recBtnFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint recBtnStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint recIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private volatile float progress = 0f;  // 0-1
     private volatile long durationMs = 0;
     private volatile long positionMs = 0;
     private volatile boolean playing = false;
+    private volatile boolean recording = false;
+    private volatile boolean recordEnabled = true;
     private volatile boolean recordMode = true;
 
+    private float density;          // 屏幕密度（用于 dp → px）
     private float trackHeight;
     private float handleRadius;
     private float playBtnRadius;
+    private float recBtnX;
     private float textMargin;
 
     private OnTimelineListener listener;
@@ -40,6 +47,8 @@ public class TimelineBar extends View {
         void onSeek(long positionMs);
         void onPlayClick();
         void onPauseClick();
+        void onRecordClick();
+        void onRecordPauseClick();
     }
 
     public TimelineBar(Context context, AttributeSet attrs) {
@@ -53,10 +62,14 @@ public class TimelineBar extends View {
     }
 
     private void init(Context context) {
-        trackHeight = 6f;
-        handleRadius = 10f;
-        playBtnRadius = 24f;
-        textMargin = 80f;
+        density = context.getResources().getDisplayMetrics().density;
+        // 所有尺寸以 dp 为单位（绘制前乘 density 转像素）。
+        // 修复：原值用 raw px，在 density=3 的设备上按钮只有 8dp 半径，
+        // 触摸目标严重不足，几乎无法点击。
+        trackHeight = dp(4f);      // 进度条高度
+        handleRadius = dp(7f);     // 拖动手柄半径
+        playBtnRadius = dp(20f);   // 圆形按钮半径（直径 40dp，接近 Material 48dp 触摸目标）
+        textMargin = dp(60f);
 
         // 从 M3 主题解析颜色
         TypedValue tv = new TypedValue();
@@ -79,13 +92,27 @@ public class TimelineBar extends View {
         playBtnPaint.setColor(primaryColor);
         playBtnPaint.setStyle(Paint.Style.FILL);
 
+        // 录制按钮颜色 = #FF4444 红色
+        recBtnFillPaint.setColor(0xFFFF4444);
+        recBtnFillPaint.setStyle(Paint.Style.FILL);
+        recBtnStrokePaint.setColor(0xFFFF4444);
+        recBtnStrokePaint.setStyle(Paint.Style.STROKE);
+        recBtnStrokePaint.setStrokeWidth(dp(2f));
+        recIconPaint.setColor(0xFFFFFFFF);
+        recIconPaint.setStyle(Paint.Style.FILL);
+
         // text 颜色 = colorOnSurfaceVariant
         context.getTheme().resolveAttribute(
                 com.google.android.material.R.attr.colorOnSurfaceVariant, tv, true);
         int textColor = tv.resourceId != 0 ? context.getColor(tv.resourceId) : 0xFF8B949E;
         textPaint.setColor(textColor);
-        textPaint.setTextSize(28f);
+        textPaint.setTextSize(dp(12f));
         textPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** dp → px 转换。 */
+    private float dp(float dp) {
+        return dp * density;
     }
 
     public void setListener(OnTimelineListener l) {
@@ -117,41 +144,75 @@ public class TimelineBar extends View {
         invalidate();
     }
 
+    /** 设置录制状态。 */
+    public void setRecording(boolean rec) {
+        this.recording = rec;
+        invalidate();
+    }
+
+    /** 设置录制按钮是否可用（导入文件模式禁用）。 */
+    public void setRecordEnabled(boolean enabled) {
+        this.recordEnabled = enabled;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         int w = c.getWidth();
         int h = c.getHeight();
         float cy = h / 2f;
 
-        // 播放/暂停按钮
-        float btnX = playBtnRadius + 8f;
+        // 录制按钮（中心 X = 左边距 8dp + 半径）
+        recBtnX = playBtnRadius + dp(8f);
+        if (recording) {
+            c.drawCircle(recBtnX, cy, playBtnRadius, recBtnFillPaint);
+            // 暂停图标：两竖条，宽 4dp 高 14dp 间距 4dp
+            c.drawRect(recBtnX - dp(3f), cy - dp(7f),
+                    recBtnX - dp(1f), cy + dp(7f), recIconPaint);
+            c.drawRect(recBtnX + dp(1f), cy - dp(7f),
+                    recBtnX + dp(3f), cy + dp(7f), recIconPaint);
+        } else {
+            float alpha = recordEnabled ? 255 : 80;
+            recBtnStrokePaint.setAlpha((int) alpha);
+            recBtnFillPaint.setAlpha((int) alpha);
+            c.drawCircle(recBtnX, cy, playBtnRadius, recBtnStrokePaint);
+            // 录制圆点：半径约为按钮半径的 35%
+            c.drawCircle(recBtnX, cy, playBtnRadius * 0.35f, recBtnFillPaint);
+            recBtnStrokePaint.setAlpha(255);
+            recBtnFillPaint.setAlpha(255);
+        }
+
+        // 播放/暂停按钮（与录制按钮间距 16dp）
+        float playBtnX = recBtnX + playBtnRadius + dp(16f) + playBtnRadius;
         if (playing) {
-            // 暂停符号（两个竖条）
-            playBtnPaint.setColor(0xFFF2A65A);
-            c.drawCircle(btnX, cy, playBtnRadius, playBtnPaint);
+            playBtnPaint.setColor(0xFF38E1C3);
+            c.drawCircle(playBtnX, cy, playBtnRadius, playBtnPaint);
             Paint pausePaint = new Paint();
             pausePaint.setColor(0xFF0E1116);
             pausePaint.setStyle(Paint.Style.FILL);
-            c.drawRect(btnX - 6f, cy - 8f, btnX - 2f, cy + 8f, pausePaint);
-            c.drawRect(btnX + 2f, cy - 8f, btnX + 6f, cy + 8f, pausePaint);
+            // 暂停图标：两竖条
+            c.drawRect(playBtnX - dp(3f), cy - dp(7f),
+                    playBtnX - dp(1f), cy + dp(7f), pausePaint);
+            c.drawRect(playBtnX + dp(1f), cy - dp(7f),
+                    playBtnX + dp(3f), cy + dp(7f), pausePaint);
         } else {
-            // 播放符号（三角形）
             playBtnPaint.setColor(0xFF38E1C3);
-            c.drawCircle(btnX, cy, playBtnRadius, playBtnPaint);
+            c.drawCircle(playBtnX, cy, playBtnRadius, playBtnPaint);
             Paint triPaint = new Paint();
             triPaint.setColor(0xFF0E1116);
             triPaint.setStyle(Paint.Style.FILL);
+            // 播放三角形：底边 16dp，宽 12dp
             android.graphics.Path tri = new android.graphics.Path();
-            tri.moveTo(btnX - 6f, cy - 9f);
-            tri.lineTo(btnX - 6f, cy + 9f);
-            tri.lineTo(btnX + 8f, cy);
+            tri.moveTo(playBtnX - dp(5f), cy - dp(8f));
+            tri.lineTo(playBtnX - dp(5f), cy + dp(8f));
+            tri.lineTo(playBtnX + dp(7f), cy);
             tri.close();
             c.drawPath(tri, triPaint);
         }
 
         // 进度条轨道
-        float trackStart = btnX + playBtnRadius + 16f;
-        float trackEnd = w - 8f;
+        float trackStart = playBtnX + playBtnRadius + dp(16f);
+        float trackEnd = w - dp(8f);
         float trackY = cy - trackHeight / 2f;
         c.drawRoundRect(trackStart, trackY, trackEnd, trackY + trackHeight,
                 trackHeight / 2f, trackHeight / 2f, trackPaint);
@@ -166,36 +227,58 @@ public class TimelineBar extends View {
             c.drawCircle(progressEnd, cy, handleRadius, handlePaint);
         }
 
-        // 时间文字
+        // 时间文字（在 trackEnd 处右对齐，纵向居中：用 FontMetrics 修正基线）
         String timeText = formatTime(positionMs) + " / " + formatTime(durationMs);
         textPaint.setTextAlign(Paint.Align.RIGHT);
-        c.drawText(timeText, trackEnd, cy + 10f, textPaint);
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float textY = cy - (fm.ascent + fm.descent) / 2f;
+        c.drawText(timeText, trackEnd, textY, textPaint);
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX();
         int w = getWidth();
-        float btnX = playBtnRadius + 8f;
-        float trackStart = btnX + playBtnRadius + 16f;
-        float trackEnd = w - 8f;
+        float rBtnX = recBtnX > 0 ? recBtnX : playBtnRadius + dp(8f);
+        float pBtnX = rBtnX + playBtnRadius + dp(16f) + playBtnRadius;
+        float trackStart = pBtnX + playBtnRadius + dp(16f);
+        float trackEnd = w - dp(8f);
+        // 触摸判定扩大 8dp，保证可点性
+        float touchPadding = dp(8f);
 
         if (e.getAction() == MotionEvent.ACTION_DOWN) {
-            // 检查是否点击播放按钮
             float cy = getHeight() / 2f;
-            if (Math.hypot(x - btnX, e.getY() - cy) < playBtnRadius + 8f) {
-                if (playing) {
-                    if (listener != null) listener.onPauseClick();
-                } else {
-                    if (listener != null) listener.onPlayClick();
+            // 检查是否点击录制按钮
+            if (Math.hypot(x - rBtnX, e.getY() - cy) < playBtnRadius + touchPadding) {
+                if (listener != null) {
+                    if (recording) {
+                        listener.onRecordPauseClick();
+                    } else {
+                        listener.onRecordClick();
+                    }
+                }
+                return true;
+            }
+            // 检查是否点击播放按钮
+            if (Math.hypot(x - pBtnX, e.getY() - cy) < playBtnRadius + touchPadding) {
+                if (listener != null) {
+                    if (playing) {
+                        listener.onPauseClick();
+                    } else {
+                        listener.onPlayClick();
+                    }
                 }
                 return true;
             }
         }
 
         if (!recordMode && durationMs > 0) {
-            // 播放模式：可拖动进度条
-            if (x >= trackStart - handleRadius && x <= trackEnd + handleRadius) {
+            // 播放模式：可拖动进度条（触摸范围上下扩展 trackHeight + 16dp）
+            float trackCY = getHeight() / 2f;
+            float touchTop = trackCY - trackHeight / 2f - dp(16f);
+            float touchBot = trackCY + trackHeight / 2f + dp(16f);
+            if (x >= trackStart - handleRadius && x <= trackEnd + handleRadius
+                    && e.getY() >= touchTop && e.getY() <= touchBot) {
                 float p = (x - trackStart) / (trackEnd - trackStart);
                 p = Math.max(0f, Math.min(1f, p));
                 long seekMs = (long) (p * durationMs);

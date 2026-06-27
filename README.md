@@ -1,403 +1,344 @@
-# 音高测试 (PitchTest)
-
-一个安卓 App：输入音频 → 提取音高信息（如国际谱 C4 = 中央 do）→ 按时间线平滑地展示在竖屏 UI 上。
-
-> 本文件是项目的**功能说明书**，用通俗中文记录功能、用法与参数。每次新增功能后都会更新。
-
----
-
-## 一、它能做什么（v2）
-
-- **三种音频输入方式**：
-  1. **麦克风**：实时采集你唱的声音。
-  2. **导入音频**：从手机里选一个音频文件分析。
-  3. **系统内录**：录制手机正在播放的声音（如音乐 App）。
-- **人声过滤**：二阶 Butterworth 带通滤波器（80-1000Hz），过滤乐器伴奏，只对人声做音高分析，提升检测稳定性。
-- **完整音频缓存**：录制/导入的原始音频写入 WAV 临时文件，分析结果（PitchEvent）存内存，不丢失数据。
-- **录制/播放双模式**：
-  - 录制模式：采集音频 + 分析音高，不出声。
-  - 播放模式：回放已缓存的音频（出声）+ 同步展示音高曲线。
-- **曲线展示**：音高用细曲线展示（相邻 voiced 点直线连接），未发声段断开，比矩形条更直观。
-- **四向拖动**：纵向拖动查看不同音域区间，横向拖动查看历史时间点，支持双指缩放行高。
-- **时间轴+播放控制**：底部进度条可拖动定位，点播放从该位置回放。
-- **设置面板**：统一管控所有可调变量（音域范围、滤波频率、平滑参数、显示参数）。
-- **声区识别**（真声 / 弱混 / 强混 / 假声）：**首版暂不实现**，已预留可插拔接口和 UI 占位。
-
-## 二、技术栈
-
-- 语言：**Java**，构建：**Gradle（多模块）**
-- 最低系统：**Android 14（API 34）**，目标/编译：API 35
-- 音频处理：**TarsosDSP**（只用 `core` 模块的 YIN 音高检测）
-- 界面：原生 Android View（竖屏），自定义 `SurfaceView` 绘制钢琴卷帘
-
-## 三、工程结构
-
-```
-PitchTest/
-├── core-dsp/        # 纯 Java 库（不依赖 Android，可单独跑单元测试）
-│   └── src/main/java/com/echovale/dsp/
-│       ├── audio/   # PCM 转换、线性重采样
-│       ├── filter/  # 人声带通滤波器（VoiceFilter, 80-1000Hz）
-│       ├── note/    # 音名转换（频率 ↔ C4/D4... ↔ MIDI ↔ cents）
-│       ├── pipeline/# 音高管线（AudioSource → YIN → 平滑 → sink）
-│       ├── queue/   # 帧队列、完整会话缓冲（ClipBuffer）
-│       ├── register/# PitchEvent 值对象、声区分类接口（可插拔，默认 NoOp）
-│       ├── smooth/  # 平滑器（概率门限 + 中值 + One-Euro + 八度一致性）
-│       └── source/  # 音频源接口（AudioSource / SourceKind）
-└── app/             # Android 应用
-    └── src/main/java/com/echovale/
-        ├── audio/   # 三种音频源 + AudioCacheManager + PlaybackEngine
-        ├── service/ # 前台采集服务（含 VoiceFilter 包装）
-        ├── settings/# AppSettings 设置数据模型
-        └── ui/      # PianoRollView / TimelineBar / SettingsSheet
-```
-
-## 四、用法（开发/运行）
-
-1. 用 Android Studio 打开本目录，或命令行：
-   - 跑纯逻辑单元测试：`./gradlew :core-dsp:test`
-   - 编译 Debug APK：`./gradlew :app:assembleDebug`
-2. 安装到 Android 14 及以上设备，打开"音高测试"。
-3. 选择输入源（麦克风 / 导入 / 系统内录），授权后即可看到音高曲线实时滚动。
-
-## 五、关键参数表
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| 采样率 | 44100 Hz | 内部统一格式（单声道 float） |
-| 缓冲区 | 2048 采样 | TarsosDSP AudioDispatcher 缓冲 |
-| Hop（步进） | 1024 采样 | 每次分析前进的样本数 |
-| 人声过滤低截 | 80 Hz | 低于此频率过滤（去鼓点） |
-| 人声过滤高截 | 1000 Hz | 高于此频率过滤（去泛音） |
-| 概率门限 | 0.9 | 低于此值视为未发声，曲线留空 |
-| 中值滤波窗口 | 5 | 去除八度跳变/离群点 |
-| One-Euro mincutoff | 1.0 | 平滑强度（偏低延迟） |
-| One-Euro beta | 0.05 | 速度系数 |
-| 卷帘默认音域 | A2–C6 | 可在设置中调整（A0–C8） |
-| 卷帘速度 | 100 px/s | 横向滚动速度，可调 |
-| 音频缓存格式 | WAV 44100Hz/mono/PCM16 | 临时文件，不落盘持久化 |
-
-## 六、所需权限
-
-| 权限 | 用途 | 何时申请 |
-|------|------|----------|
-| `RECORD_AUDIO` | 麦克风采集 | 选"麦克风"时运行时申请 |
-| `POST_NOTIFICATIONS` | 前台服务通知（Android 13+） | 首次启动采集时 |
-| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MICROPHONE` | 麦克风前台服务 | 麦克风源 |
-| `FOREGROUND_SERVICE_MEDIA_PROJECTION` | 系统内录前台服务 | 系统音频源 |
-| `READ_MEDIA_AUDIO` | 读取音频文件 | 选"导入"时（按系统版本） |
-| MediaProjection 用户同意弹窗 | 系统音频采集授权 | 选"系统内录"时 |
-
-## 七、数据处理模块（core-dsp）
-
-这一块是 app 的"大脑"，专门算音高。它是个**纯 Java 库**，不依赖手机硬件，所以能在电脑上直接跑测试，不用连手机。
-
-### 它做了什么
-
-1. **音名转换**：把频率转成国际谱音名。比如 440Hz → A4（标准音 la），261.6Hz → C4（中央 do）。还会算 cents（音分），表示偏离标准音多少，范围 ±50。
-2. **概率门限**：YIN 算法每次会给一个"把握值"（0~1）。低于 0.9 就当没唱准，这帧丢弃、曲线留空——避免噪声乱跳。
-3. **中值平滑**：取最近 5 帧的中间值，挡住偶尔的八度跳变（比如突然蹦到倍频）。
-4. **One-Euro 平滑**：一种自适应滤波——唱得快就跟得快，唱得稳就压得住抖动，兼顾流畅和低延迟。
-5. **声区接口**：真声 / 弱混 / 强混 / 假声的分类做成可插拔接口，首版只放一个"什么都不分"的占位实现，留好位置以后接。
+# echovale — 音高检测 App
 
-### 关键参数
+一个 Material Design 风格的 Android 音高检测应用，支持三种音频输入源，实时检测并显示音高曲线，可定位回放。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 标准音 | A4 = 440Hz = MIDI 69 | la 是基准音 |
-| 概率门限 | 0.9 | 把握不到 90% 就当没唱 |
-| 中值窗口 | 5 帧 | 看最近 5 帧取中间值 |
-| One-Euro mincutoff | 1.0 | 平滑强度，越小越稳 |
-| One-Euro beta | 0.05 | 动得越快跟得越紧 |
-| 缓冲区 / 步进 | 2048 / 1024 采样 | 每次分析多长、前进多少 |
+## 功能说明
 
-### 测试
+### 三种音频输入源
 
-共 **61 条**单元测试，全在普通电脑上跑（不用手机）：
+| 来源 | 说明 | 录制 | 定位续录 |
+|------|------|------|----------|
+| 麦克风 | 实时采集麦克风输入 | ✅ | ✅ |
+| 系统内录 | 通过 MediaProjection 采集系统音频 | ✅ | ✅ |
+| 导入文件 | 一次性全量解码本地音频 | ❌ | ❌ |
 
-- 音名转换 6 条（C4 / A4 / A5 / C0 / 升 A4 / 未发声）
-- 中值平滑 4 条（低概率 / 高概率 / 离群剔除 / 恒定稳定）
-- One-Euro 4 条（恒定 / 阶跃收敛 / 未发声透传 / 重置）
-- 声区接口 2 条（契约验证）
-- YIN 集成 1 条（440Hz 正弦波检测 ≈ 440Hz）
-- PCM 转换 7 条（float↔PCM16 往返 / 立体声降混 / 边界）
-- 线性重采样 6 条（升采样 / 降采样 / 跨 buffer 连续性 / 比例）
-- 帧队列 5 条（丢最旧背压 / 阻塞 take / 关闭后 EOF）
-- TarsosDSP 流适配 5 条（跨帧填满 / 往返精度 / 阻塞 / EOF / 格式）
-- 音频源接口 4 条（按序推送 / kind / stop 阻断 / 枚举）
-- 八度一致性 5 条（倍频纠偏 / 半频纠偏 / 渐变透传 / 重置）
-- 管线端到端 1 条（1s 440Hz 正弦 → A4 检测 + 线程终止）
-- 人声滤波 4 条（低频衰减 / 高频衰减 / 人声频段透传 / 跨帧连续性）
-- 回看缓冲 7 条（完整保留 / 顺序 / 空 / 范围查询 / 空范围 / 首末时间戳 / 清空）
+### 主要交互
 
-跑测试命令：
+- **音高曲线卷帘（PianoRollView）**：左侧拟物钢琴键（黑键左对齐、夹在白键间），上侧音频波形概览固定置顶，中央显示音高随时间变化的曲线
+- **音高线布局**：仅自然音（C/D/E/F/G/A/B）画一根横线，对数刻度等半音间距，升号隐藏；每条线右侧显示小字体国际谱音高（如 C4）
+- **渲染层级**：背景 → 音高线 → 音高曲线 → 定位轴 → 音频波形 → 钢琴键（琴键最顶层覆盖波形左侧）
+- **vsync 对齐高刷渲染**：渲染线程使用 `Choreographer.postFrameCallback` 对齐屏幕 vsync 信号，自动适配 60/90/120Hz 刷新率，无撕裂无卡顿
+- **播放头左移 20%**：回放模式下曲线从屏幕右侧滚入，录制模式下新事件精准出现在播放头处
+- **四向滑动（OverScroller 标准阻尼）**：X/Y 两轴均使用安卓原生 OverScroller 物理阻尼，1:1 跟手 + fling 惯性衰减；双指缩放行高（0.5x–2.0x）
+- **双模式触摸交互**：
+  - 录制模式：拖动曲线可查看历史，松手后平滑动画回正到当前录制位置（不允许跳转）
+  - 播放模式：拖动可查看历史/未来（不超过缓存末尾），点击（位移 < 20px）定位到对应时间并开始回放
+- **钢琴键点击试听**：点击任意琴键播放对应 MIDI 音号的真实钢琴采样音色（SoundPool 加载 88 键 MP3，A0-C8）
+- **音名显示**：所有琴键（黑键 + 白键）标注国际谱音高（如 C4、F#3）
+- **底部时间轴（TimelineBar）**：左侧两个圆形按钮（录制 / 播放），右侧进度条可拖动定位
 
-```
-./gradlew :core-dsp:test
-```
+### 按钮触摸目标
 
-## 八、音频源（文件）
+TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
+- 圆形按钮半径：20dp（直径 40dp，接近 Material 推荐 48dp 触摸目标）
+- 触摸判定区域：按钮半径 + 8dp 容差
+- 进度条触摸范围：上下扩展 16dp，方便拖动
 
-导入音频文件时，用 Android 系统的 **MediaExtractor + MediaCodec** 做"流式解码"——边读边解码，不用把整个文件塞进内存。
+## 已修复的关键 Bug
 
-### 它做了什么
+### Bug 1：导入文件后音高图形几秒后消失
+**根因**：`enterPlaybackMode()` 通过 `onPitchEvent()` 推送事件，走容量为 256 的 `ArrayBlockingQueue`，大文件事件溢出丢失。
 
-1. **选音轨**：`MediaExtractor` 打开文件（支持 content Uri 直传，不用拷贝），找到第一条 `audio/*` 轨道。
-2. **解码**：`MediaCodec` 按轨道 MIME 创建解码器（AAC / MP3 / FLAC 等），同步循环：喂输入缓冲 → 取输出缓冲。
-3. **转 float**：解码器输出 PCM16 小端 → `PcmConverters.pcm16ToFloat` 转成 float（多声道自动降混为单声道）。
-4. **重采样**：`LinearResampler` 把原始采样率（如 44100/48000）统一到 44100 Hz，支持跨 buffer 连续性。
-5. **喂管线**：积累到 1024 样本一帧，推给 `PitchPipeline` 的 sink。
-6. **出声（默认静音）**：同步把 PCM16 写入 `AudioTrack` 播放，**默认音量 0**（避免突然大音量），可随时开关切到满音量。AudioTrack 的 write 会阻塞，把解码节流到实时速度——这样卷帘才能"跟着音乐走"实时滚动。
+**修复**：新增 `PianoRollView.setEventsDirectly(List<PitchEvent>)`，直接批量写入 `allEvents`，绕过队列。
 
-### 关键参数
+### Bug 2：频繁闪退（并发 AudioTrack 写入）
+**根因**：`seekTo()` 调用 `playThread.interrupt()` 但不等待线程终止，旧线程仍在 `track.write()` 阻塞时新线程启动，两个线程同时操作 AudioTrack 导致 native 崩溃。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 解码超时 | 10000 μs | `dequeueInput/OutputBuffer` 等待上限 |
-| 帧长 | 1024 样本 | 攒满一帧才推给管线 |
-| 采样率 | 44100 Hz | 内部统一格式 |
-| 默认音量 | 0（静音） | 可开关切到 1.0 |
+**修复**：`PlaybackEngine.stopPlayThread()` 使用 `join(2000)` 等待线程完全终止后再操作 AudioTrack。
 
-## 九、钢琴卷帘（PianoRollView v2）
+### Bug 3：拖动进度时电流声 / 闪退
+**根因**：
+1. `FileInputStream.skip()` 不保证全量跳过，导致 PCM 数据错位 → 电流声
+2. 同 Bug 2 的并发问题
 
-音高检测结果用"钢琴卷帘"式 UI 展示——竖屏、暗色"录音棚控制台"风格，**细曲线**展示音高变化。
+**修复**：
+1. `skipFully()` 循环跳过，保证精确字节数
+2. WAV 文件头 RIFF 校验，防止损坏文件
+3. `stopPlayThread()` 串行化 AudioTrack 操作
 
-### v2 改动
+### Bug 4：TimelineBar 按钮无法点击
+**根因**：所有尺寸用 raw px（如 `playBtnRadius = 24f` = 8dp），在 density=3 的设备上触摸目标严重不足。
 
-1. **曲线展示**：相邻 voiced PitchEvent 用直线连接（Path lineTo），未发声段断开留空。Y 轴精确到 cents（midi + cents/100），比 v1 的矩形条更直观。
-2. **可配音域**：音域范围可在设置中调整（默认 A2-C6），不再硬编码 C3-C6。
-3. **纵向拖动**：GestureDetector onScroll 控制纵向偏移，当音域范围超过屏幕可见高度时可上下拖动查看不同区间。
-4. **横向拖动**：播放模式下可横向拖动查看历史时间点，录制模式跟随实时不可拖动。
-5. **双指缩放**：保留行高缩放（0.5x-2.0x）。
-6. **完整会话存储**：所有 PitchEvent 存入 `allEvents` 列表，不再有 30s 窗口淘汰。
+**修复**：引入 `density` 字段和 `dp()` 辅助方法，所有尺寸改为 dp 单位。
 
-### 技术实现
+### Bug 5：播放结束后 UI 不复位
+**根因**：`PlaybackEngine.playLoop()` EOF 后只设 `playing = false`，UI 无感知，轮询循环无条件 `postDelayed` 永远跑。
 
-- `SurfaceView` + 独立渲染线程（30fps），`lockHardwareCanvas` 硬件加速。
-- `ArrayBlockingQueue<PitchEvent>(256)` 非阻塞接收事件（满即丢）。
-- `Path` 绘制曲线，`ANTI_ALIAS` 抗锯齿。
-- `GestureDetector` 处理拖动手势，`ScaleGestureDetector` 处理缩放。
+**修复**：
+1. `PlaybackEngine.setCompletionCallback(Consumer<Boolean>)`，仅 EOF（非 pause/stop/seek）触发
+2. `MainActivity` 轮询循环改为 PLAYING 状态才续发，并增加 `isPlaying()` 兜底检测
+3. completion 回调中复位 `tvStatus` 文字与 `highlightMidi`，避免残留末尾事件信息
 
-### 关键参数
+### Bug 6：导入文件后音高曲线只显示前半段（核心数据丢失）
+**现象**：44 秒参考音频，PitchEvent 只到 25077ms（约 57%），播放到 25 秒后曲线消失（voiced=0）。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 音域 | A2–C6（可配） | 可在设置中调整 A0–C8 |
-| 滚动速度 | 100 px/s（可配） | 内容向左移动速度 |
-| 帧率 | 30 fps | 渲染线程刷新率 |
-| 缩放范围 | 0.5x–2.0x | 双指缩放行高倍数 |
-| 游标位置 | 右侧固定 | 距右 64dp |
-| 队列容量 | 256 | 事件缓冲队列大小 |
+**根因**：`PcmFrameQueue` 容量只有 64，满时"丢最旧帧"（为实时录制设计的背压策略）。文件解码速度远超 YIN 检测速度，队列始终满，约 43% 的帧被丢弃，YIN 只处理了前半段数据。
 
-## 十、已知限制
+**修复**：`PcmFrameQueue` 新增 `offerBlocking(float[])` 方法（满时阻塞等待，不丢帧）。`PitchPipeline.start()` 根据 `source.kind()` 选择入队策略：
+- 文件离线解码（`SourceKind.FILE`）→ `offerBlocking`，全量处理不丢帧
+- 实时录制（麦克风/系统内录）→ `offer`，丢最旧保证采集线程不阻塞
 
-- **系统内录**只能采集允许被捕获的应用（`allowAudioPlaybackCapture`），部分 App 会禁止，此时采不到数据并会提示用户。
-- **声区识别**首版不提供，UI 预留位置显示"待接入"。
-- YIN 偶尔会出现八度误差（半倍/倍频），已用中值滤波 + 八度一致性校验缓解。
+**代价**：导入 44 秒音频需等约 44 秒（解码速度 = YIN 处理速度 ≈ 实时），但数据完整。验证：事件数 1081 → 1911（+77%），覆盖完整 44 秒。
 
-## 十一、音频源（麦克风）
+### Bug 7：播放位置超出音频实际时长
+**现象**：seek 后 `playbackPosMs` 到 44030ms 后继续涨，超出 PitchEvent 覆盖范围，波形播放头越界。
 
-麦克风实时采集声音，用 `AudioRecord` 读取 PCM 数据。
+**根因**：`AudioTrack.flush()` 后 `getPlaybackHeadPosition()` 不保证归零，可能累计历史值。`PlaybackEngine.getPositionMs()` 未钳制，导致位置越界。
 
-### 它做了什么
+**修复**：`getPositionMs()` 返回值钳制到 `[0, durationMs]`。
 
-1. **采集**：`AudioRecord` 用 MIC 音源，44100Hz、单声道、PCM_FLOAT 格式。每次读 1024 样本，推给 `PitchPipeline`。
-2. **降级（D13）**：如果设备不支持 PCM_FLOAT，自动回退到 PCM_16BIT，再用 `PcmConverters` 转 float。
-3. **前台服务**：Android 14 要求麦克风采集必须在**前台服务**中进行。`CaptureService` 负责显示通知、管理生命周期。
-4. **权限**：需要 `RECORD_AUDIO`（录音）和 `POST_NOTIFICATIONS`（前台服务通知）两个权限。
+### Bug 8：导入后初始视图 viewLatestMs=0 导致曲线消失
+**根因**：`PianoRollView.renderFrame()` 中，`playbackMode=true` 但 `playbackPositionMs=0`（未开始播放）时，`referenceMs=0`，导致 `drawCurve` 过滤掉 `t > 500ms` 的事件，98.7% 事件不可见。
 
-### Android 14 前台服务约束（C1/C2）
+**修复**：`playbackMode && playbackPositionMs > 0` 才用播放头位置作为参考；否则用 `allEvents` 最后事件时间，显示完整曲线概览。
 
-| 约束 | 说明 |
-|------|------|
-| C1 5 秒内 | `onStartCommand` 首行必须调 `startForeground`，否则系统抛异常杀服务 |
-| C2 类型匹配 | 运行时 `foregroundServiceType` 必须是清单声明的子集（清单声明了 microphone\|mediaProjection） |
+### Bug 9：seek 定位后播放电流声（PCM 帧错位）
+**现象**：回放模式下随机定位到某个时间点，播放出纯电流声。
 
-### 关键参数
+**根因**：`PlaybackEngine.playLoop()` 中 `skipBytes = (WAV_HEADER_SIZE - 4) + (startPosMs * SAMPLE_RATE * 2 / 1000)` 计算的字节偏移可能为奇数，导致 PCM16 半帧错位，每个采样高低字节颠倒 → 电流声。此外定位超出文件范围时未做边界检查，可能读到文件末尾不完整数据。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 采样率 | 44100 Hz | 统一格式 |
-| 声道 | 单声道 | 降混到 mono |
-| 帧长 | 1024 样本 | 每次读取 |
-| 编码 | PCM_FLOAT（首选）/ PCM_16BIT（降级） | D13 |
+**修复**：
+1. `skipBytes &= ~1L` — 向下对齐到偶数，保证 PCM16 帧边界对齐
+2. 边界检查：`if (skipBytes >= fileRemaining)` → 视为自然结束，避免越界读取
 
-## 十二、音频源（系统内录）
+### Bug 10：定位轴与音高曲线未对齐
+**现象**：播放头（定位轴）在屏幕右侧，但新事件出现在播放头左侧，曲线和播放头不同步。
 
-录制手机正在播放的声音（如音乐 App），用 `AudioPlaybackCaptureConfiguration` + `MediaProjection` 实现。
+**根因**：播放头位置在屏幕右侧（`w - playheadInset`），录制模式下新事件应出现在播放头处，但视图参考时间计算不一致。回放模式下有缓存的曲线应从屏幕右侧滚入，但由于播放头在右侧，曲线无法延伸到右侧。
 
-### 它做了什么
+**修复**：
+1. 播放头左移到 `labelWidth + (w - labelWidth) * 0.2f`（约屏幕 20% 处），给右侧留出曲线滚动空间
+2. 统一用 `getViewPositionMs()` 作为录制和播放模式的视图参考时间
+3. `drawCurve` 的 xMax 从 `playheadX + 50` 扩展到 `screenW + 50`，允许曲线延伸到屏幕右边缘
 
-1. **授权流程**：用户点"系统"按钮 → 弹出系统屏幕采集授权窗 → 用户同意后，`resultCode` + `Intent` 传给 `CaptureService`。
-2. **前台服务**：`CaptureService` 以 `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` 类型启动前台服务（C2 清单已声明）。
-3. **MediaProjection**：服务内调 `getMediaProjection(resultCode, data)` 获取实例（C3 每会话全新、不缓存），并注册 `Callback`（C4 必须在操作前注册），`onStop` 时自动停止管线。
-4. **采集配置**：`AudioPlaybackCaptureConfiguration` 只采 `USAGE_MEDIA` / `USAGE_GAME` / `USAGE_UNKNOWN` 三类播放（C5 可采 usage 约束）。
-5. **降级（D13）**：首选 PCM_FLOAT，不支持则回退 PCM_16BIT 再转 float。
-6. **限制**：只能采集允许被捕获的应用（`allowAudioPlaybackCapture=true`），部分 App 会禁止。
+### Bug 11：拖动受当前播放时间限制，无法查看未来段落
+**现象**：播放模式下左右拖动只能看到当前播放时间之前的曲线，无法提前查看后续段落。
 
-### Android 14 时序约束（C3/C4/C5）
+**根因**：录制模式下 `scrollX` 钳制为 `>= 0`（无未来数据），但该限制被错误地套用到播放模式，导致播放模式也无法拖到未来。
 
-| 约束 | 说明 |
-|------|------|
-| C3 单次使用 | `MediaProjection` 实例每会话全新，不缓存复用 |
-| C4 先注册 Callback | `registerCallback` 必须在任何操作前调用，`onStop` 时释放资源 |
-| C5 先前台后获取 | `getMediaProjection` 必须在 `startForeground(MEDIA_PROJECTION)` 之后调用 |
+**修复**：新增 `clampScrollX(x)`，按模式分别钳制：
+- 录制模式：`scrollX >= 0`（无未来时间，不可拖到未来）
+- 播放模式：`scrollX >= (playbackPositionMs - durationMs) * pxPerSec / 1000`，允许拖到未来（负值），但不能超过缓存音频末尾
+- 由 `setDurationMs()` 在进入播放模式时注入总时长
 
-### 关键参数
+### Bug 12：录制模式拖动后不回正（必须点击才回正）
+**现象**：录制模式下拖动曲线查看历史后，松手不会回正，必须再点击一次才回到当前录制位置。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 采样率 | 44100 Hz | 统一格式 |
-| 声道 | 单声道 | 降混到 mono |
-| 帧长 | 1024 样本 | 每次读取 |
-| 采集 usage | MEDIA / GAME / UNKNOWN | 只采这三类播放 |
-| 编码 | PCM_FLOAT（首选）/ PCM_16BIT（降级） | D13 |
+**根因**：`onTouchEvent` 的 ACTION_UP 仅在判定为点击（位移 < 20px）时才执行 `scrollX = 0`；拖动（位移 >= 20px）后松手不触发任何回正逻辑，`scrollX` 保持非零，视图停留在历史位置。
 
-## 十三、回看缓冲（ClipBuffer v2）
+**修复**：
+1. 录制模式下 `ACTION_UP` 无论点击或拖动，一律调用 `animateScrollXToZero()` 平滑回正
+2. `animateScrollXToZero()` 使用 `ValueAnimator`（300ms）将 `scrollX` 从当前值动画归零，避免突跳
+3. 拖动开始时（`onScroll`）调用 `cancelScrollAnimator()` 取消未完成的回正动画，防止动画与拖动冲突
 
-管线输出的每个 `PitchEvent` 同时推给钢琴卷帘和 `ClipBuffer`——v2 改为完整会话保留（无窗口淘汰），供回放模式按时间范围查询。
+### Bug 13：播放中拖动曲线后点击跳转闪退
+**现象**：播放模式下在曲线区域拖动后点击跳转，音频不卡但页面卡住 1-2 秒后闪退；底部进度条跳转正常。
 
-### v2 改动
+**根因**：`PlaybackEngine.play(fromMs)` 调用 `stopPlayThread()` 前未设置 `running=false`、`playing=false`，旧播放线程因 `while(running && playing)` 永不退出，`join(2000)` 超时后两个线程同时操作同一个 `AudioTrack` → native 闪退。1-2 秒卡顿正是 `join(2000)` 超时等待。而 `seekTo()` 因先设 `playing=false; running=false;` 再 `stopPlayThread()`，旧线程正常退出，所以不闪退。
 
-1. **去窗口淘汰**：v1 有 30s 滑动窗口淘汰；v2 保留完整会话的所有 PitchEvent。
-2. **范围查询**：新增 `getEventsInRange(fromMs, toMs)` 供 PlaybackEngine 按时间范围取出事件。
-3. **首末时间戳**：新增 `getFirstTimeMs()` / `getLastTimeMs()` 供 TimelineBar 计算总时长。
-4. **线程安全**：所有方法 synchronized（采集线程写、UI 线程读）。
+**修复**：`play()` 在调用 `stopPlayThread()` 前先 `running = false; playing = false;`，与 `seekTo()` 保持一致的线程终止协议。
 
-### 关键参数
+### Bug 14：120fps 渲染不流畅
+**现象**：使用 `Thread.sleep(8ms)` 模拟 120fps 渲染，画面仍有卡顿，且与屏幕 vsync 不同步导致撕裂/抖动。
 
-| 参数 | 值 | 通俗解释 |
-|------|-----|---------|
-| 保留策略 | 完整会话 | 不淘汰，存到 clear() |
-| 存储内容 | PitchEvent | 不存音频帧（D24） |
-| 线程安全 | synchronized | 采集线程写、UI 线程读 |
-| 范围查询 | getEventsInRange | 按时间范围返回事件子集 |
+**根因**：`Thread.sleep(8ms)` 是固定睡眠，无法对齐屏幕 vsync 信号；当设备刷新率为 60Hz/90Hz 时，sleep 8ms 会导致帧重复或丢帧；且 sleep 精度受系统调度影响，实际帧率波动大。
 
-## 十四、人声过滤（VoiceFilter）
+**修复**：改用 Android 标准 `Choreographer.postFrameCallback` 对齐 vsync：
+1. 渲染线程改用 `HandlerThread`（提供 Looper，Choreographer 需要线程本地 Looper）
+2. `startRender()` 在渲染线程上注册 `Choreographer.FrameCallback`
+3. `doFrame()` 每帧由 vsync 信号触发，绘制完成后调用 `Choreographer.getInstance().postFrameCallback(this)` 请求下一帧
+4. `stopRender()` 在渲染线程上 `removeFrameCallback` + `quitSafely()`
+5. 自动适配设备刷新率（60Hz/90Hz/120Hz），无需手动 sleep，无撕裂
 
-在 YIN 音高检测之前过滤掉乐器伴奏，只保留人声频段，提升检测稳定性。
+### Bug 15：滑动曲线无阻尼（一甩到底，手感过滑）
+**现象**：手指拖动曲线后松手，画面瞬间停止，没有任何惯性衰减；fling 手势速度过快导致曲线飞出可视范围，手感生硬。
 
-### 它做了什么
+**根因**：`onScroll` 直接 `scrollX -= distanceX`（1:1 映射，无阻尼系数），且未实现 `onFling` 惯性滑动，松手即停。
 
-1. **带通滤波**：二阶 Butterworth 带通（默认 80-1000Hz），串联高通（低截 80Hz 去鼓点）和低通（高截 1000Hz 去泛音）。
-2. **跨帧连续**：内部 Biquad 滤波器维护状态（x1/x2/y1/y2），跨帧连续不突变。
-3. **可配参数**：低截/高截频率可在设置面板调整。
-4. **可开关**：设置面板可关闭人声过滤（此时原始音频直接送 YIN）。
-5. **纯 Java**：不依赖 Android，可 TDD。
+**修复**（PianoRollView.java）：
+1. `onScroll` 阻尼系数 0.5：`scrollX -= distanceX * 0.5f`，拖动手感更沉稳
+2. 新增 `onFling`：初速 = 手指速度 × 0.15（`flingVelocityX = velocityX * 0.15f`），仅横向 fling 生效
+3. `doFrame()` 每帧施加 fling 速度并衰减：`scrollX += flingVelocityX; flingVelocityX *= 0.93f`
+4. 速度低于 `FLING_MIN_VELOCITY`(1.5) 时停止，调用 `onInteractionEnd()` 进入松手处理流程
+5. `onDown` 时清零 fling 速度并取消回正动画，避免与新拖动冲突
 
-### 关键参数
+### Bug 16：曲线/钢琴键仅 60fps（操作 120fps 但视觉 60fps）
+**现象**：触摸操作跟手（120fps），但曲线和钢琴键的视觉位置更新有肉眼可见的抖动/滞后，整体只呈现 60fps 效果。
 
-| 参数 | 默认值 | 通俗解释 |
-|------|--------|---------|
-| 低截频率 | 80 Hz | 低于此频率被衰减（去鼓点） |
-| 高截频率 | 1000 Hz | 高于此频率被衰减（去泛音） |
-| 滤波器阶数 | 二阶 | Butterworth Q=0.707 |
+**根因**：渲染线程（Choreographer）已 vsync 对齐，但 `playbackPositionMs` 由主线程 8ms `postDelayed` 轮询更新。主线程被 UI 任务阻塞时，位置更新延迟导致渲染线程读到旧位置，产生 60fps 抖动。
 
-## 十五、音频缓存（AudioCacheManager）
+**修复**（PianoRollView.java + MainActivity.java）：
+1. PianoRollView 新增 `positionProvider`（`LongSupplier`）字段 + `setPositionProvider()` 方法
+2. `doFrame()` 每帧直接调用 `positionProvider.getAsLong()` 拉取最新播放位置，绕过主线程轮询
+3. MainActivity `enterPlaybackMode()` 设置 `pianoRoll.setPositionProvider(playbackEngine::getPositionMs)`
+4. MainActivity `stopPlayback()` 清除 `pianoRoll.setPositionProvider(null)`，避免悬空引用
+5. 移除轮询循环中的 `pianoRoll.setPlaybackPositionMs(pos)`（改由渲染线程自取），轮询仅用于自然结束检测
 
-录制/导入的原始音频写入 app 缓存目录的 WAV 文件，供 PlaybackEngine 回放。
+### Bug 17：播放暂停跳回开头 / 停止录制跳回开头
+**现象**：播放模式下点击暂停，播放头跳回 0 而非停留在当前播放时间；录制模式下停止录制，视图跳回开头而非停留在录制末尾。
 
-### 它做了什么
+**根因**：主线程轮询循环的 else 分支（用于检测自然结束）在 `isPlaying()` 返回 false 时触发，而暂停后 `isPlaying()` 恰为 false，导致误判为"播放结束"并复位到 0。
 
-1. **开始缓存**：`beginCache(prefix)` 创建临时 WAV 文件，预留 44 字节 header 空间。
-2. **追加写入**：`writeFrames(float[])` 把 PCM float 转 PCM16 追加写入文件。
-3. **完成缓存**：`finishCache()` 补全 WAV header（回填 RandomAccessFile），返回可回放文件。
-4. **清理**：`clear()` 删除缓存文件。
-5. **WAV 格式**：44100Hz / mono / PCM16。
+**修复**（MainActivity.java）：
+1. `onPlayClick`/`onPauseClick` 暂停时：先记录 `currentPos = getPositionMs()`，再 `pause()`，立即 `stopPlaybackPositionPolling()`（停止轮询避免 else 误触发），最后 `setPosition(currentPos)` 保留位置
+2. `onRecordPauseClick`/录制→播放切换：停留 `pianoRoll.getSessionDurationMs()`（录制末尾），不跳回 0
+3. 轮询 else 分支增加 `pos >= dur - 50` 守卫：仅当位置接近结尾时才判定为自然结束并复位，否则视为暂停状态保留当前位置
 
-## 十六、回放引擎（PlaybackEngine）
+### Bug 18：滑动曲线时播放驱动叠加移动（无法精准定位）
+**现象**：播放中拖动曲线时，曲线位置同时受拖动和播放驱动双重控制，互相叠加导致曲线持续漂移；松手后想点击曲线跳转定位时，因曲线仍在播放驱动下移动，最终定位点偏离预期。
 
-回放已缓存的 WAV 文件 + 同步推送 PitchEvent，实现音画同步回放。
+**根因**：`getViewPositionMs()` 始终使用实时 `playbackPositionMs` 作为参考，拖动时未冻结播放驱动，导致拖动偏移与播放前进叠加。
 
-### 它做了什么
+**修复**（PianoRollView.java 冻结机制）：
+1. 新增冻结状态：`freezeActive`（交互中）、`frozenRefMs`（冻结参考时间）、`freezeEndTimeMs`（冻结到期时间）
+2. 首次 `onScroll` 时调用 `activateFreeze()`：冻结参考时间 = 当前实时位置，停止播放驱动叠加
+3. `getViewPositionMs()` 在 `isFrozen()` 时使用 `frozenRefMs`（固定值），否则使用实时位置
+4. `onInteractionEnd()`（松手/fling 停止）：播放模式设置 `freezeEndTimeMs = now + 1000ms`（1s 延迟恢复播放驱动），录制模式触发回正动画
+5. `isFrozen()` 判定：交互中 OR 未到冻结到期时间 OR fling 仍在衰减 → 继续冻结
+6. 1s 延迟设计目的：松手后给用户充足时间点击曲线跳转，避免播放驱动移动干扰最终定位
 
-1. **播放**：从指定时间点读 WAV PCM16 → AudioTrack 播放（出声）。
-2. **音画同步**：按时间戳推送对应的 PitchEvent 给 UI。
-3. **节流**：AudioTrack.write 阻塞把回放节流到实时速度。
-4. **控制**：`play(fromMs)` / `pause()` / `stop()` / `seekTo(ms)`。
+### Bug 19：滑动灵敏度太高（无物理阻尼）
+**现象**：手指拖动曲线后松手，滑动过于灵敏，没有安卓原生的物理惯性手感。
 
-## 十七、时间轴（TimelineBar）
+**修复**（PianoRollView.java）：
+1. 用 `OverScroller` 替换手动 fling 衰减（`flingVelocityX *= 0.93`），使用系统标准物理摩擦系数
+2. `onScroll` 改为 1:1 跟手（移除 `* 0.5f` 阻尼系数），fling 物理衰减交由 OverScroller 负责
+3. `onFling` 设置 `flingPending` + `pendingVX`/`pendingVY` volatile 标志，渲染线程 `doFrame` 消费并调用 `scroller.fling()`（保证单线程访问 OverScroller）
+4. `doFrame` 每帧 `computeScrollOffset()` 推进 fling，越界则 `forceFinished(true)`，结束触发 `onInteractionEnd()`
 
-底部进度条 + 播放/暂停按钮 + 时间显示。
+### Bug 20：上下滑动无阻尼（仅左右有 fling）
+**现象**：左右滑动有 fling 惯性，但上下滑动（查看不同音域）松手即停，无惯性。
 
-### 它做了什么
+**修复**（PianoRollView.java）：
+1. `onFling` 同时检查 X/Y 两轴速度，均超过 `minFlingVelocity` 阈值才触发
+2. `pendingVY = -velocityY`（因 `onScroll` 中 `scrollY += distanceY`，方向需取反）
+3. `startFling()` 计算 Y 边界（音域总高与可视区推导），调用 `scroller.fling(sx, sy, vx, vy, minX, maxX, minY, maxY, 0, 0)` 两轴 fling
 
-1. **进度条**：水平进度条显示当前播放位置/总时长。
-2. **播放/暂停**：左侧圆形按钮，点击切换播放/暂停。
-3. **拖动定位**：播放模式下可拖动进度条定位历史时间点。
-4. **录制模式**：进度条跟随实时位置，不可拖动。
-5. **回调**：`onSeek(ms)` / `onPlayClick()` / `onPauseClick()`。
+### Bug 21：方格音高背景不直观（应用横线表示音高）
+**现象**：音高区域用方格（白键/黑键行背景）划分，视觉杂乱；升号音（C#4 等）也显示横线和标签。
 
-## 十八、设置面板（SettingsSheet）
+**修复**（PianoRollView.java）：
+1. 移除方格背景（`rowWhitePaint`/`rowBlackPaint` 整宽行填充）
+2. 改为仅自然音（C/D/E/F/G/A/B）画一根横线（行中心），升号隐藏不画线不标音名
+3. 对数刻度：等半音间距（MIDI 等分），符合音乐标准
+4. 每条音高线最右侧（x=w）显示小字体国际谱音高（如 "C4"），字号为标准字号的 0.8 倍
 
-AlertDialog + SeekBar 统一管控所有可调变量。
+### Bug 22：层级关系错误（波形/定位轴/琴键 z-order 混乱）
+**现象**：波形在最底层，定位轴贯穿全屏（包括波形区），琴键与曲线层级不明确。
 
-### 设置项
+**修复**（PianoRollView.java renderFrame 重排 z-order）：
+1. 新层级（底→顶）：背景 → 音高线 → 音高曲线 → 定位轴 → 音频波形 → 钢琴键
+2. 波形固定上侧，在定位轴之上（定位轴从 waveformHeight 开始绘制，不侵入波形区）
+3. 钢琴键最顶层，左侧键栏全高延伸到顶部覆盖波形左侧
+4. 时间网格从 waveformHeight 开始，避免覆盖波形
 
-| 分组 | 设置项 | 范围 | 默认值 |
-|------|--------|------|--------|
-| 音域 | 最低音 | A0–C8 (MIDI 21-108) | A2 (45) |
-| 音域 | 最高音 | A0–C8 (MIDI 21-108) | C6 (84) |
-| 滤波 | 人声过滤开关 | 开/关 | 开 |
-| 滤波 | 低截频率 | 50–200 Hz | 80 Hz |
-| 滤波 | 高截频率 | 500–4000 Hz | 1000 Hz |
-| 平滑 | 概率门限 | 0.50–1.00 | 0.90 |
-| 平滑 | 中值窗口 | 3–9 | 5 |
-| 平滑 | One-Euro minCutoff | 0.1–5.0 | 1.0 |
-| 平滑 | One-Euro beta | 0.00–0.50 | 0.05 |
-| 显示 | 滚动速度 | 50–200 px/s | 100 |
-| 显示 | 行高 | 14–56 dp | 28 |
+### Bug 23：钢琴音色为代码合成（不够真实）
+**现象**：钢琴键点击播放的是谐波叠加 + ADSR 合成音色，不够真实。
 
-设置项变更通过 `AppSettings.Listener` 回调即时通知相关模块。用 `SharedPreferences` 持久化。
+**修复**（PianoSynth.java + MainActivity.java）：
+1. 从 base.apk 提取 88 个真实钢琴采样 MP3（A0-C8，降号命名 Db/Eb/Gb/Ab/Bb）到 `assets/piano/`
+2. 重写 PianoSynth：用 `SoundPool` 预加载 88 键，`play(midi)` 查 `midiToSoundId` 映射播放
+3. 构造函数改为 `PianoSynth(Context)`，MainActivity 传入 `this`
+4. SoundPool 原生支持多音并发（MAX_STREAMS=8）、低延迟，无需手动合成
+5. `onDestroy` 调用 `pianoSynth.release()` 释放资源
 
-## 十九、开发约定
+### Bug 24：黑键夹在两白键之间（未嵌进，视觉不协调）
+**现象**：黑键与白键同高度同位置并排排列，看起来像夹在中间，缺少"黑键嵌进白键之间"的真实钢琴视觉。
 
-- **TDD**：`core-dsp` 纯逻辑先写测试再写实现（红-绿-重构）。
-- **提交规范**：Conventional Commits，如 `feat(dsp): add pitch-to-note converter`。
-- **改文件**：对已有文件只做精准修改，不重写整文件。
+**修复**（PianoRollView.java drawPianoKeys）：
+1. 改为"先画白键再画黑键"两轮循环
+2. 白键全高全宽绘制，自然填补黑键上下空隙
+3. 黑键高度改为行高 70%，垂直居中跨行（上下各留 15% 白键填充）
+4. 黑键仍保持左对齐 60% 宽，3D 凸起效果不变
 
-## 二十、v3 重构（已完成）
+### Bug 25：钢琴键按下后无持续高亮（无法看出选中的音高）
+**现象**：点击钢琴键仅播放音色，琴键和对应音高线无视觉反馈，用户难以分辨当前选中的音高。
 
-v2 产物存在三大不可用问题，v3 通过 11 个提交全部修复并新增 UI 功能。
+**修复**（PianoRollView.java drawPianoKeys + 音高线循环 + onTouchEvent）：
+1. 新增 `sustainedHighlightMidi` 字段（区别于 `highlightMidi` 播放跟踪青色）
+2. 琴键点击时设置 `sustainedHighlightMidi = midi`，按其他键时自动切换
+3. 持续高亮使用琥珀色：琴键描边 + 半透明填充
+4. 音高线循环同步高亮：被隐藏的黑键音高线临时显示，自然音线变琥珀色加粗
+5. 右侧音名标签同步变琥珀色
 
-### 修复的 Bug
+### Bug 26：拖动松手后曲线对齐偏移（冻结→解冻切换时参考时间不一致）
+**现象**：拖动冻结期间 `getViewPositionMs()` 基于固定 `frozenRefMs`，松手解冻后切换到实时 `liveRefMs`，两者差异导致曲线瞬间偏移到错误位置。
 
-1. **文件源无法进入播放**：`FileDecodeSource` 有自己的 `AudioTrack` 实时阻塞解码，缓存写入从未完成。v3 删除 AudioTrack，新增 `onComplete` 回调（用 `completed` flag 确保只在自然 EOS 时触发），文件导入后全量解码 → 自动进入播放模式。同时用 `AtomicLong` 样本计数生成 0 起始音频时钟（替代 `SystemClock::elapsedRealtime`），解决解码远超实时导致时间戳不匹配的问题。包装 `FileDecodeSource` 为匿名 `AudioSource`，每帧先写 `audioCache` 再过滤送管线。
-2. **麦克风/系统回放损坏**：事件时间戳用 wall-clock 绝对值（如 12345678ms），`PlaybackEngine` 从 0 计算音频位置，永远不匹配。v3 采用 **Hybrid 归零模型**：PlaybackEngine 持有 `firstEventTs = events.get(0).getTimeMs()`，`playLoop()` 比较改为 `event.getTimeMs() - firstEventTs <= currentMs`；pianoRoll 在 `enterPlaybackMode()` 时将事件归一化为 0 起始副本。`play()`/`seekTo()` 时 `track.flush()` 把 head 归零，统一用 `currentMs = startPosMs + head*1000/SR`。播放期 pitchSink 只更新 tvStatus + setHighlightMidi，不再重复 onPitchEvent。
-3. **PianoRollView 渲染不同步**：播放模式下用 `allEvents` 最后时间戳渲染，不跟音频位置同步。v3 新增 `playbackPositionMs` 字段，由 `Handler.postDelayed` 50ms 轮询 `playbackEngine.getPositionMs()` 更新。`renderFrame()` 播放模式用 `playbackPositionMs - scrollX/pxPerMs` 作为渲染基准。`getViewPositionMs()` 播放模式返回 `playbackPositionMs - scrolled`（播放头所指时间），点播放从此处回放。
+**修复**（PianoRollView.java doFrame）：
+1. 新增 `wasFrozen` 字段记录上一帧冻结状态
+2. doFrame 中检测 `wasFrozen && !nowFrozen` 解冻瞬间
+3. 解冻瞬间强制 `scrollX = 0f`，并终止 scroller 和回正动画
+4. 曲线立即对齐当前播放位置，消除偏移
 
-### 新增功能
+### Bug 27：可调参数缺失（缩放/冻结延迟未暴露到设置面板）
+**现象**：用户无法通过设置面板调整曲线缩放比例和拖动冻结延迟，影响不同使用场景。
 
-1. **Material Design 3**：主题从 `Theme.MaterialComponents` 迁移到 `Theme.Material3.Dark.NoActionBar`，按钮改为 `MaterialButton`（TonalButton 样式），设置面板改为 `MaterialAlertDialogBuilder`，TimelineBar 颜色从 M3 主题属性解析。
-2. **左侧钢琴键盘**：白键全宽 + 黑键 60% 宽右对齐，当前音高琴键高亮（`highlightMidi`，amber alpha=80）。C 键保留八度文字标注。键盘随 `scrollY` 同步滚动。
-3. **交点音高标签**：播放头与曲线交点处显示圆角背景 + 音高文字（如"A4 440Hz"），同时设置 `highlightMidi` 高亮对应琴键。`drawIntersectionLabel()` 遍历 allEvents 找 x 最接近 playheadX 的 voiced 事件。
-4. **点击定位播放**：拖动到历史位置（定位轴固定不动）→ 点播放 → `startPlaybackAt(getViewPositionMs())` → 从该位置回放。`onSeek` 回调接 `playbackEngine.seekTo()` + `pianoRoll.setPlaybackPositionMs()` + `resetScrollX()`。
+**修复**（AppSettings.java + SettingsSheet.java + MainActivity.java）：
+1. AppSettings 新增 `KEY_SCALE`（0.5~2.0）和 `KEY_FREEZE_DELAY_MS`（0~3000ms）及对应 getter/setter
+2. SettingsSheet 显示组新增两个滑块：缩放（0.5~2.0x，步进 0.1）、冻结延迟（0~3000ms，步进 100）
+3. 滚动速度滑块范围从 50-200 扩展到 50-300
+4. MainActivity `applySettingsToPianoRoll()` 新增 `setScale()` + `setFreezeDelayMs()` 调用
+5. 设置变更通过 `onDisplayChanged` 回调即时生效
 
-### 架构决策
+## 关键技术参数
 
-| 决策 | 选择 | 理由 |
+| 参数 | 值 | 说明 |
 |------|------|------|
-| 文件解码时钟 | AtomicLong 样本计数 | 解码远超实时，wall-clock 无法用于回放同步 |
-| 事件时间戳归零 | Hybrid 模型 | PlaybackEngine 持绝对+firstEventTs，pianoRoll 灌归一化副本，零换算 |
-| 播放头基线 | track.flush() 归零 | seek 后也能正确计算位置 |
-| 播放期事件灌入 | enterPlaybackMode 全量灌一次 | 避免 v2 重复灌入 bug |
-| 播放位置同步 | Handler.postDelayed 50ms | 20fps 足够流畅 |
-| 键盘渲染位置 | 复用 PianoRollView 左侧 labelWidth | 自动同步 scrollY |
+| 采样率 | 44100 Hz | AudioTrack + AudioRecord |
+| 编码 | PCM 16-bit 小端 | 单声道 |
+| 帧大小 | 1024 samples | PlaybackEngine 读取块 |
+| WAV 头 | 44 字节 | 标准 RIFF/WAVE |
+| 事件队列 | 256 容量 | 仅用于实时录制；播放模式用 setEventsDirectly 绕过 |
+| 渲染帧率 | vsync 对齐 | Choreographer.postFrameCallback，自动适配 60/90/120Hz |
+| 位置拉取 | 渲染线程每帧 | doFrame 直接调 positionProvider，绕过主线程轮询，曲线/琴键全 120fps |
+| 轮询间隔 | 8 ms | 仅用于自然结束检测，不再驱动曲线位置 |
+| 播放头位置 | 屏幕左侧 20% | 曲线从右侧滚入，录制模式事件精准出现在播放头 |
+| 钢琴音色 | SoundPool 真实采样 | 88 键 MP3（A0-C8），从 base.apk 提取，MAX_STREAMS=8 并发 |
+| 黑键宽度 | 标签宽 60% | 左对齐，高度 70% 居中跨行（白键全高全宽填补上下空隙） |
+| 滑动阻尼 | OverScroller 标准 | 系统物理摩擦系数，X/Y 两轴通用，1:1 跟手 |
+| fling 触发阈值 | 系统最小 fling 速度 | ViewConfiguration.getScaledMinimumFlingVelocity() |
+| 音高线刻度 | 对数（等半音间距） | 仅自然音 C/D/E/F/G/A/B 画线，升号隐藏；持续高亮时黑键线临时显示 |
+| 音高线右侧标签 | 标准字号 0.8 倍 | 国际谱音高（如 C4），右对齐在 x=w |
+| 渲染 z-order | 背景<音高线<曲线<定位轴<波形<琴键 | 琴键最顶层覆盖波形左侧，波形固定上侧 |
+| 持续高亮 | 琥珀色 | 手动按键持续保持（按其他键切换），描边+填充；区别于播放跟踪青色高亮 |
+| 冻结延迟 | 默认 1000 ms（可配 0~3000ms） | 松手后曲线不随播放移动，便于点击跳转；可在设置面板调整 |
+| 行高缩放 | 默认 1.0x（可配 0.5~2.0x） | 影响卷帘垂直密度，可在设置面板调整 |
+| 滚动速度 | 默认 100 px/s（可配 50~300） | 曲线横向移动速度，可在设置面板调整 |
 
-### 新增参数
+## 工程约束
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| firstEventTs | 事件首时间戳 | PlaybackEngine 时间戳归零基准 |
-| playbackPositionMs | 0 | 播放头位置（0 起始，50ms 轮询更新） |
-| 播放位置轮询间隔 | 50ms | Handler.postDelayed 更新频率 |
-| highlightMidi | -1 | 当前高亮琴键 MIDI 音符号 |
-| 键盘宽度 | labelWidth (56dp) | 左侧钢琴键条宽度 |
-| 交点标签字号 | text_caption (14sp) | 播放头音高文字大小 |
-| 交点标签圆角 | barCorner (4dp) | 播放头音高背景圆角 |
+- **AudioTrack 单线程**：所有操作前必须 `stopPlayThread()` + `join()` 等待线程终止
+- **FileInputStream.skip 不可靠**：必须用 `skipFully()` 循环跳过
+- **WAV 文件校验**：播放前校验 RIFF 魔数，防止损坏文件导致噪音
+- **PCM16 帧对齐**：seek 字节偏移必须 `&= ~1L` 向下对齐到偶数，否则半帧错位导致电流声
+- **seek 边界检查**：`skipBytes >= fileRemaining` 时视为自然结束，避免越界读取导致电流声/闪退
+- **事件批量加载**：大文件用 `setEventsDirectly()`，不用容量受限的队列
+- **队列入队策略区分实时/离线**：实时录制用 `offer()`（丢最旧背压），文件解码用 `offerBlocking()`（阻塞不丢帧），否则离线数据会丢失
+- **播放位置钳制**：`getPositionMs()` 必须钳制到 `[0, durationMs]`，因为 `AudioTrack.flush()` 后播放头位置不可靠
+- **completion 回调必须复位全部 UI**：`tvStatus`、`highlightMidi`、`timelineBar`、`pianoRoll` 播放头都要复位，避免残留
+- **播放头位置统一参考**：录制和播放模式均用 `getViewPositionMs()` 作为视图参考时间，保证播放头与曲线对齐
+- **触摸交互区分模式**：录制模式不允许跳转，拖动松手后 `animateScrollXToZero()` 平滑回正（ValueAnimator 300ms）；播放模式仅点击（位移 < 20px）触发 seek+回放，拖动后松手不跳转
+- **拖动边界钳制**：`clampScrollX()` 按模式分别处理 —— 录制模式 `scrollX >= 0`；播放模式 `scrollX >= (playbackPositionMs - durationMs) * pxPerSec / 1000`，允许查看未来但不能超过缓存末尾
+- **PianoSynth SoundPool 采样**：88 键真实钢琴 MP3 预加载到 SoundPool，`play(midi)` 查映射播放；`onDestroy` 必须 `release()` 释放；构造需传 Context
+- **渲染对齐 vsync**：必须用 `Choreographer.postFrameCallback`（在 HandlerThread 上注册），不能用 `Thread.sleep` 模拟帧率；`stopRender` 必须先 `removeFrameCallback` 再 `quitSafely`
+- **PlaybackEngine 线程终止协议**：`play()` 和 `seekTo()` 在调用 `stopPlayThread()` 前都必须先 `running=false; playing=false;`，否则旧线程因 `while(running && playing)` 永不退出，`join` 超时后双线程并发操作 AudioTrack → 闪退
+- **120fps 位置拉取**：渲染线程 `doFrame()` 必须通过 `positionProvider` 直接从 PlaybackEngine 拉位置，不能依赖主线程 8ms 轮询更新 `playbackPositionMs`，否则主线程阻塞时曲线/琴键位置抖动仅 60fps
+- **暂停位置保留**：暂停时必须先 `getPositionMs()` 记录当前位置再 `pause()`，并立即 `stopPlaybackPositionPolling()`；轮询 else 分支必须用 `pos >= dur - 50` 守卫，仅自然结束才复位，否则暂停被误判为结束导致跳回开头
+- **拖动冻结机制**：拖动开始时 `activateFreeze()` 冻结参考时间，`getViewPositionMs()` 用 `frozenRefMs` 替代实时位置，避免拖动与播放驱动叠加；松手后播放模式延迟 1s（`freezeEndTimeMs = now + 1000`）才恢复播放驱动，给点击跳转留窗口
+- **拖动冻结→解冻瞬间同步**：解冻时 `getViewPositionMs` 从 `frozenRefMs` 切换到 `liveRefMs` 会导致曲线偏移；doFrame 中用 `wasFrozen` 字段检测冻结→解冻瞬间，强制 `scrollX=0` 同步当前播放位置，消除偏移
+- **fling OverScroller 跨线程安全**：OverScroller 需单线程访问；`onFling`（主线程）设置 `volatile flingPending`/`pendingVX`/`pendingVY` 标志，`doFrame`（渲染线程）消费并调用 `scroller.fling()`，保证 OverScroller 仅在渲染线程操作
+- **渲染 z-order 固定**：背景 → 音高线 → 曲线 → 定位轴 → 波形 → 琴键（不可乱序）；定位轴从 waveformHeight 起绘不侵入波形区；琴键最顶层覆盖波形左侧
+- **音高线仅自然音**：升号（黑键）不画线不标音名；对数刻度等半音间距；右侧标签字号为标准 0.8 倍；持续高亮时黑键音高线临时显示
+- **黑键嵌进白键**：白键全高全宽，黑键高度 70% 垂直居中跨行（上下各留 15% 白键填补）；先画白键再画黑键，自然呈现"黑键嵌进两白键之间"的真实钢琴视觉
+- **持续高亮与播放跟踪高亮分离**：`sustainedHighlightMidi`（琥珀色，手动按键持续保持）vs `highlightMidi`（青色，跟随曲线交点）；两者可并存，优先级为持续高亮 > 播放跟踪
+- **可配置参数集中在 AppSettings**：缩放、冻结延迟、滚动速度、音域等均通过 AppSettings + SettingsSheet 暴露，设置变更通过 `onDisplayChanged` 回调即时同步到 PianoRollView
 
-### 已知限制
+## 构建
 
-- **文件解码时钟丢帧**：`AtomicLong` 计数按每次检测 +1024 样本递增，若 `PcmFrameQueue(64)` 满丢帧，事件时间戳会略前于实际音频位置。队列容量 64≈1.5s 缓冲，丢帧概率低。
-- **seek 后非无缝续播**：`seekTo()` → `play(startPosMs)` 会 flush+重开 FileInputStream，有轻微音频断点。这是"从位置回放"语义，非"暂停续播"。
-- **M3 Slider 降级**：设置面板仍用 SeekBar（离线 M3 Slider 需额外验证），v2 已有降级经验。
+```bash
+./gradlew :app:installDebug   # 构建并安装到模拟器
+./gradlew :app:assembleDebug  # 仅构建 APK
+```
+
+应用 ID：`com.echovale.pitchtest`
+主 Activity：`com.echovale.MainActivity`

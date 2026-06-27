@@ -74,4 +74,38 @@ public class OctaveConsistencyFilterTest {
         PitchDetection out = filter.process(d(440.0, 0.95, 10L));
         assertEquals("reset 后首帧应透传 440", 440.0, out.getFrequency(), 1.0);
     }
+
+    /** 加权投票：输入 220,440,220,220,220 → 440 帧被投票矫正到 220。 */
+    @Test
+    public void weightedVote_correctsOctaveUp() {
+        filter.process(d(220.0, 0.95, 0L));
+        filter.process(d(440.0, 0.95, 10L));
+        filter.process(d(220.0, 0.95, 20L));
+        filter.process(d(220.0, 0.95, 30L));
+        PitchDetection out = filter.process(d(220.0, 0.95, 40L));
+        assertTrue("加权投票应保持发声", out.isVoiced());
+        assertEquals("所有帧应矫正到 220 附近", 220.0, out.getFrequency(), 2.0);
+    }
+
+    /** 加权投票：输入 440,220,440,440,440 → 220 帧被投票矫正到 440。 */
+    @Test
+    public void weightedVote_correctsOctaveDown() {
+        filter.process(d(440.0, 0.95, 0L));
+        filter.process(d(220.0, 0.95, 10L));
+        filter.process(d(440.0, 0.95, 20L));
+        filter.process(d(440.0, 0.95, 30L));
+        PitchDetection out = filter.process(d(440.0, 0.95, 40L));
+        assertTrue("加权投票应保持发声", out.isVoiced());
+        assertEquals("所有帧应矫正到 440 附近", 440.0, out.getFrequency(), 2.0);
+    }
+
+    /** 加权投票：全部 440 → 不应产生误矫正。 */
+    @Test
+    public void weightedVote_doesNotOvercorrect() {
+        for (int i = 0; i < 5; i++) {
+            PitchDetection out = filter.process(d(440.0, 0.95, i * 10L));
+            assertTrue("应保持发声", out.isVoiced());
+            assertEquals("全 440 不应被矫正", 440.0, out.getFrequency(), 1.0);
+        }
+    }
 }
