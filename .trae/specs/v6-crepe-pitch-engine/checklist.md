@@ -83,7 +83,7 @@
 - [ ] 麦克风实时录制 10 秒无卡顿（待端到端验证）
 - [ ] 已安装到用户设备 192.168.5.236:45565（待用户安装）
 - [x] README.md 已更新 v6 说明（新增 Bug 28-31、技术参数、工程约束、v6 总览章节）
-- [ ] 已用 git-commit skill 提交（进行中）
+- [x] 已用 git-commit skill 提交（commit 03aef83）
 
 ## 用户原始需求覆盖检查
 - [x] 需求 1（更精细化音高提取）：CREPE tiny 模型替换 YIN（PitchDetector 接口双引擎，null 时回退 YIN）

@@ -102,7 +102,9 @@ public class CrepePitchDetector implements PitchDetector {
         // 44.1kHz → 16kHz 线性重采样（core-dsp 提供）
         float[] resampled = Resampler16k.resample(samples);
         appendToBuffer(resampled);
-        if (bufferSize < MODEL_INPUT_SIZE) return;
+        if (bufferSize < MODEL_INPUT_SIZE) {
+            return;
+        }
 
         // 取末 1024 样本作为推理输入，重置缓冲开始下一窗口
         int start = bufferSize - MODEL_INPUT_SIZE;
@@ -137,23 +139,48 @@ public class CrepePitchDetector implements PitchDetector {
         bufferSize += resampled.length;
     }
 
-    /** 归一化：除以最大绝对值，避免幅值过大导致推理异常。全零则不动。 */
+    /**
+     * 归一化：CREPE 官方标准预处理 mean=0, std=1。
+     *
+     * <p>原实现用 max-abs 缩放到 [-1,1]，既不居中（mean≠0）也不标准化（std≠1），
+     * 导致模型输入分布与训练时严重偏移，输出概率退化（实测 prob=0.0139）。
+     * 改为标准 z-score 归一化后，CREPE tiny 对清晰人声典型 prob=0.5-0.99。
+     *
+     * <p>全零/接近静音时 std≈0，仅减均值（保持零输出），模型自然输出低 prob。
+     */
     private void normalize(float[] x) {
-        float maxAbs = 0f;
+        float sum = 0f;
+        for (float v : x) sum += v;
+        float mean = sum / x.length;
+        float variance = 0f;
         for (float v : x) {
-            float a = Math.abs(v);
-            if (a > maxAbs) maxAbs = a;
+            float d = v - mean;
+            variance += d * d;
         }
-        if (maxAbs > 0f) {
-            for (int i = 0; i < x.length; i++) x[i] /= maxAbs;
+        float std = (float) Math.sqrt(variance / x.length);
+        if (std > 1e-6f) {
+            for (int i = 0; i < x.length; i++) x[i] = (x[i] - mean) / std;
+        } else {
+            for (int i = 0; i < x.length; i++) x[i] = x[i] - mean;
         }
     }
 
+    /**
+     * 返回最近一次推理结果，<b>不清空</b>（peek 语义）。
+     *
+     * <p>原因：{@link #acceptFrame} 每 ~23ms 调用一次（TarsosDSP hop=1024@44.1k），
+     * 但推理每 ~46ms 才触发一次（需累积 2 帧 743@16k 样本达 1024 阈值）。
+     * 原消费语义（取走后清空 latest）导致 poll() 交替返回 PRESENT/EMPTY，
+     * 管线把 EMPTY 填充为 unvoiced，帧序列呈 U,V,U,V 交替模式，
+     * {@code MinDurationFilter} 因连续 voiced <3 帧而丢弃所有检测。
+     *
+     * <p>peek 语义保证 poll() 每次都返回最近一次推理结果，平滑链看到连续 voiced 帧。
+     * 当音频变静音时，CREPE 输出 unvoiced/低 prob，latest 自然更新为 unvoiced，
+     * peek 返回 unvoiced，行为正确。
+     */
     @Override
     public Optional<PitchDetection> poll() {
-        Optional<PitchDetection> result = latest;
-        latest = Optional.empty();
-        return result;
+        return latest;
     }
 
     @Override

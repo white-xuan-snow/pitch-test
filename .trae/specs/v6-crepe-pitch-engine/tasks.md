@@ -101,7 +101,7 @@
   - [ ] SubTask 14.4: 安装到 emulator-5554 验证（待用户操作）
   - [ ] SubTask 14.5: 安装到用户设备 192.168.5.236:45565（待用户操作）
   - [x] SubTask 14.6: 更新 README.md 添加 v6 说明（Bug 28-31、技术参数、工程约束、v6 总览章节）
-  - [ ] SubTask 14.7: 使用 git-commit skill 提交（进行中）
+  - [x] SubTask 14.7: 使用 git-commit skill 提交（commit 03aef83，120 文件，2387 insertions）
 
 # Task Dependencies
 - Task 2 依赖 Task 1（模型文件先就位才能测试加载）

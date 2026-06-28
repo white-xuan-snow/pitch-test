@@ -314,18 +314,20 @@ public class  MainActivity extends AppCompatActivity {
         List<PitchSmoother> chain = Arrays.asList(
                 confidenceFilter,
                 new MinDurationFilter(),
-                new MedianPitchSmoother(settings.getProbThreshold(), settings.getMedianWindow()),
+                new MedianPitchSmoother(0.0, settings.getMedianWindow()),
                 new OctaveConsistencyFilter(),
                 new OneEuroPitchSmoother(settings.getOneEuroMinCutoff(), settings.getOneEuroBeta()));
         pipe = new PitchPipeline(
                 wrapped,
                 chain,
                 new RegisterClassifier(),
-                ev -> runOnUiThread(() -> {
-                    pianoRoll.onPitchEvent(ev);
+                ev -> {
                     clipBuffer.append(ev);
-                    tvStatus.setText(ev.toString());
-                }),
+                    runOnUiThread(() -> {
+                        pianoRoll.onPitchEvent(ev);
+                        tvStatus.setText(ev.toString());
+                    });
+                },
                 audioClock,
                 buildDetector());
         pipe.start();
@@ -357,11 +359,13 @@ public class  MainActivity extends AppCompatActivity {
         final long firstTs = snap.isEmpty() ? 0 : snap.get(0).getTimeMs();
         pianoRoll.setPlaybackMode(true);
         // 归一化为 0 起始时间戳，直接批量灌入（绕过容量 256 的队列）
+        // Fix-C: 使用 8 参构造器保留 register 字段（7 参版本硬编码 Register.NONE 导致曲线全青色）
         List<PitchEvent> normalized = new java.util.ArrayList<>(snap.size());
         for (PitchEvent ev : snap) {
             normalized.add(new PitchEvent(
                     ev.getTimeMs() - firstTs, ev.getFrequency(), ev.getMidi(),
-                    ev.getNoteName(), ev.getCents(), ev.getProbability(), ev.isVoiced()));
+                    ev.getNoteName(), ev.getCents(), ev.getProbability(), ev.isVoiced(),
+                    ev.getRegister()));
         }
         pianoRoll.setEventsDirectly(normalized);
         pianoRoll.setWaveform(cachedWavFile);
@@ -466,6 +470,9 @@ public class  MainActivity extends AppCompatActivity {
         playbackEngine.setCompletionCallback(success -> runOnUiThread(() -> {
             if (sessionState != SessionState.PLAYING) return;  // 状态已切走则忽略
             stopPlaybackPositionPolling();
+            // Fix-D: 必须调用 seekTo(0) 重置引擎位置，否则 getPositionMs() 持续返回末尾值，
+            // 导致 positionProvider 每帧覆盖 playbackPositionMs=0，曲线卡在末尾看似"消失"
+            playbackEngine.seekTo(0);
             timelineBar.setPlaying(false);
             timelineBar.setPosition(0);
             pianoRoll.setPlaybackPositionMs(0);
@@ -503,6 +510,8 @@ public class  MainActivity extends AppCompatActivity {
                     long dur = playbackEngine.getDurationMs();
                     if (pos >= dur - 50) {
                         stopPlaybackPositionPolling();
+                        // Fix-D: 同步重置引擎位置（与 completion callback 一致）
+                        playbackEngine.seekTo(0);
                         timelineBar.setPlaying(false);
                         timelineBar.setPosition(0);
                         pianoRoll.setPlaybackPositionMs(0);

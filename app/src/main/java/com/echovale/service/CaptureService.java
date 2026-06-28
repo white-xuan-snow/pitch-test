@@ -207,7 +207,7 @@ public class CaptureService extends Service {
         List<PitchSmoother> chain = Arrays.asList(
                 new ConfidenceFilter(cThreshold),
                 new MinDurationFilter(),
-                new MedianPitchSmoother(0.9, 5),
+                new MedianPitchSmoother(0.0, 5),
                 new OctaveConsistencyFilter(),
                 new OneEuroPitchSmoother(1.0, 0.05));
         // v6 Task 10：注入 CREPE 检测器；模型不可用时回退 YIN（det=null）

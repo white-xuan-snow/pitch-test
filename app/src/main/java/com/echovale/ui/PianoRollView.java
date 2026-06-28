@@ -1020,7 +1020,6 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         synchronized (allEvents) {
             snapshot = new ArrayList<>(allEvents);
         }
-        int voicedCount = 0;
 
         // 可视边界：左侧不超过琴键标签，右侧延伸到屏幕宽度（允许未来曲线滚入）
         float xMin = labelWidth - 50;
@@ -1084,7 +1083,6 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 curvePath.lineTo(x, y);
                 currentAlpha = alpha;  // 更新段末点 alpha（单 Path 只能整体一个 alpha）
             }
-            voicedCount++;
             prevX = x;
             prevY = y;
         }
