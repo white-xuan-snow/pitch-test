@@ -274,6 +274,7 @@ public class  MainActivity extends AppCompatActivity {
         isRecording = true;
         sessionState = SessionState.RECORDING;
         currentSourceKind = SourceKind.FILE;
+        setKeepScreenOn(true);  // v7.2 需求 3：导入文件（离线录制）期间亮屏
         timelineBar.setRecordEnabled(false);
         audioCache.beginCache("file");
 
@@ -404,6 +405,7 @@ public class  MainActivity extends AppCompatActivity {
         isRecording = true;
         sessionState = SessionState.RECORDING;
         currentSourceKind = SourceKind.MICROPHONE;
+        setKeepScreenOn(true);  // v7.2 需求 3：录制期间亮屏
         timelineBar.setRecording(true);
         timelineBar.setRecordEnabled(true);
 
@@ -433,6 +435,7 @@ public class  MainActivity extends AppCompatActivity {
         currentSourceKind = SourceKind.SYSTEM;
         savedResultCode = resultCode;
         savedData = data;
+        setKeepScreenOn(true);  // v7.2 需求 3：录制期间亮屏
         timelineBar.setRecording(true);
         timelineBar.setRecordEnabled(true);
 
@@ -491,6 +494,7 @@ public class  MainActivity extends AppCompatActivity {
         }));
         playbackEngine.play(seekMs);
         sessionState = SessionState.PLAYING;
+        setKeepScreenOn(true);  // v7.2 需求 3：播放期间亮屏
         pianoRoll.setPlaybackPositionMs(seekMs);
         timelineBar.setPlaying(true);
         startPlaybackPositionPolling();
@@ -555,6 +559,7 @@ public class  MainActivity extends AppCompatActivity {
         pianoRoll.setPositionProvider(null);
         pianoRoll.setPlaybackMode(false);
         timelineBar.setPlaying(false);
+        setKeepScreenOn(false);  // v7.2 需求 3：停止播放后恢复息屏
     }
 
     /** 停止录制，完成缓存。 */
@@ -585,6 +590,7 @@ public class  MainActivity extends AppCompatActivity {
                 settings.isVoiceFilterOn(), settings.getLowCutHz(), settings.getHighCutHz());
         CaptureService.confidenceThreshold = settings.getCrepeConfidenceThreshold();
         CaptureService.sink = createPitchSink();
+        setKeepScreenOn(true);  // v7.2 需求 3：续录期间亮屏
         if (currentSourceKind == SourceKind.MICROPHONE) {
             CaptureService.start(this, SourceKind.MICROPHONE);
         } else if (currentSourceKind == SourceKind.SYSTEM) {
@@ -614,10 +620,20 @@ public class  MainActivity extends AppCompatActivity {
         pianoRoll.setRegisterDisplayEnabled(settings.getRegisterDisplayEnabled());
     }
 
+    /** v7.2 需求 3：录制/播放时保持屏幕常亮，停止后恢复系统默认息屏策略。 */
+    private void setKeepScreenOn(boolean on) {
+        if (on) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
         stopPlayback();
+        setKeepScreenOn(false);  // v7.2 需求 3：销毁时清除亮屏标志
         if (pipe != null) pipe.stop();
         // 安全兜底：pipe.stop() 已会关闭检测器，此处防止未启动管线时泄漏
         if (crepePitchDetector != null) {
