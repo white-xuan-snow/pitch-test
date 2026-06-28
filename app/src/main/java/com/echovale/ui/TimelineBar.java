@@ -24,6 +24,8 @@ public class TimelineBar extends View {
     private final Paint recBtnStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint recIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // v7.2 需求 4：曲线滑动时进度条上的高亮竖条画笔
+    private final Paint highlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private volatile float progress = 0f;  // 0-1
     private volatile long durationMs = 0;
@@ -32,6 +34,9 @@ public class TimelineBar extends View {
     private volatile boolean recording = false;
     private volatile boolean recordEnabled = true;
     private volatile boolean recordMode = true;
+    // v7.2 需求 4：曲线滑动时进度条高亮状态
+    private volatile long highlightMs = 0;
+    private volatile boolean highlightActive = false;
 
     private float density;          // 屏幕密度（用于 dp → px）
     private float trackHeight;
@@ -108,6 +113,10 @@ public class TimelineBar extends View {
         textPaint.setColor(textColor);
         textPaint.setTextSize(dp(12f));
         textPaint.setTextAlign(Paint.Align.CENTER);
+
+        // v7.2 需求 4：高亮竖条画笔（4dp 宽，比轨道高，亮青色区分进度填充）
+        highlightPaint.setColor(0xFF7CFFEB);
+        highlightPaint.setStyle(Paint.Style.FILL);
     }
 
     /** dp → px 转换。 */
@@ -154,6 +163,15 @@ public class TimelineBar extends View {
     public void setRecordEnabled(boolean enabled) {
         this.recordEnabled = enabled;
         invalidate();
+    }
+
+    /** v7.2 需求 4：设置曲线滑动时进度条上的高亮竖条位置。
+     *  active=true 时在 ms 位置画 4dp 宽青色竖条；active=false 时取消高亮。
+     *  线程安全：字段 volatile，invalidate 可从任意线程调用（内部 post 到 UI 线程）。 */
+    public void setHighlightMs(long ms, boolean active) {
+        this.highlightMs = ms;
+        this.highlightActive = active;
+        postInvalidateOnAnimation();
     }
 
     @Override
@@ -225,6 +243,18 @@ public class TimelineBar extends View {
         // 拖动手柄
         if (durationMs > 0) {
             c.drawCircle(progressEnd, cy, handleRadius, handlePaint);
+        }
+
+        // v7.2 需求 4：曲线滑动高亮竖条（4dp 宽，16dp 高，超出轨道上下各 6dp）
+        if (highlightActive && durationMs > 0) {
+            float hp = (float) highlightMs / durationMs;
+            hp = Math.max(0f, Math.min(1f, hp));
+            float hx = trackStart + (trackEnd - trackStart) * hp;
+            float barHalfH = dp(8f);  // 竖条半高
+            float barHalfW = dp(2f);  // 竖条半宽
+            c.drawRoundRect(hx - barHalfW, cy - barHalfH,
+                    hx + barHalfW, cy + barHalfH,
+                    barHalfW, barHalfW, highlightPaint);
         }
 
         // 时间文字（在 trackEnd 处右对齐，纵向居中：用 FontMetrics 修正基线）

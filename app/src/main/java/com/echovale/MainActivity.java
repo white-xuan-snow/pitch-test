@@ -117,6 +117,17 @@ public class  MainActivity extends AppCompatActivity {
 
         // 钢琴键点击 → 播放对应标准钢琴音色（所有模式均生效）
         pianoRoll.setOnPianoKeyListener(midi -> pianoSynth.play(midi));
+
+        // v7.2 需求 4：曲线滑动 → 进度条显示高亮竖条；松手/跳转 → 取消高亮
+        pianoRoll.setOnScrollListener(new PianoRollView.OnScrollListener() {
+            @Override public void onScrollActive(long viewMs) {
+                timelineBar.setHighlightMs(viewMs, true);
+            }
+            @Override public void onScrollSettled() {
+                timelineBar.setHighlightMs(0, false);
+            }
+        });
+
         Button btnFile = findViewById(R.id.btnFile);
         Button btnMic = findViewById(R.id.btnMic);
         Button btnSys = findViewById(R.id.btnSys);

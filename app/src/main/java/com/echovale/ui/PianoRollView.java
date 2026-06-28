@@ -1,5 +1,7 @@
 package com.echovale.ui;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
@@ -70,6 +72,20 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     public void setOnPianoKeyListener(OnPianoKeyListener listener) {
         this.keyListener = listener;
     }
+
+    /** v7.2 需求 4：曲线滑动状态回调（用于通知进度条显示/取消高亮竖条）。 */
+    public interface OnScrollListener {
+        /** 滑动激活/持续中，viewMs 为当前查看位置（ms）。 */
+        void onScrollActive(long viewMs);
+        /** 滑动结束（scrollX 归零、跳转、回退或回正完成）。 */
+        void onScrollSettled();
+    }
+    private OnScrollListener scrollListener;
+    public void setOnScrollListener(OnScrollListener listener) {
+        this.scrollListener = listener;
+    }
+    /** v7.2 需求 4：onScrollActive 60Hz 节流时间戳（避免 120fps 渲染压垮主线程） */
+    private long lastScrollNotifyMs = 0;
 
     // ---- 音域（可配） ----
     private volatile int midiLo = 45;    // A2 默认
@@ -330,6 +346,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                         scrollX -= distanceX;
                         scrollX = clampScrollX(scrollX);
                         scrollY += distanceY;
+                        // v7.2 需求 4：通知进度条显示高亮竖条（UI 线程，直接调用）
+                        if (scrollListener != null && scrollX != 0f) {
+                            scrollListener.onScrollActive(getViewPositionMs());
+                        }
                         return true;
                     }
                     @Override
@@ -434,6 +454,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
         flingPending = false;
         cancelScrollAnimator();
+        // v7.2 需求 4：跳转/回退取消进度条高亮
+        if (scrollListener != null) scrollListener.onScrollSettled();
     }
 
     /** 设置当前高亮琴键（-1 表示无高亮）。 */
@@ -496,11 +518,20 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         cancelScrollAnimator();
         if (Math.abs(scrollX) < 1f) {
             scrollX = 0f;
+            // v7.2 需求 4：回正完成取消进度条高亮
+            if (scrollListener != null) scrollListener.onScrollSettled();
             return;
         }
         scrollAnimator = ValueAnimator.ofFloat(scrollX, 0f);
         scrollAnimator.setDuration(300);
         scrollAnimator.addUpdateListener(a -> scrollX = (float) a.getAnimatedValue());
+        // v7.2 需求 4：动画结束取消进度条高亮
+        scrollAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (scrollListener != null) scrollListener.onScrollSettled();
+            }
+        });
         scrollAnimator.start();
     }
 
@@ -726,8 +757,21 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 scrollX = 0f;
                 if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
                 cancelScrollAnimator();
+                // v7.2 需求 4：解冻后取消进度条高亮（post 到 UI 线程，回调中操作 TimelineBar）
+                if (scrollListener != null) {
+                    post(() -> scrollListener.onScrollSettled());
+                }
             }
             wasFrozen = nowFrozen;
+            // v7.2 需求 4：冻结期间持续通知进度条高亮位置（60Hz 节流，post 到 UI 线程）
+            if (scrollListener != null && nowFrozen && scrollX != 0f) {
+                long now = SystemClock.uptimeMillis();
+                if (now - lastScrollNotifyMs >= 16) {  // ~60Hz
+                    lastScrollNotifyMs = now;
+                    final long viewMs = getViewPositionMs();
+                    post(() -> scrollListener.onScrollActive(viewMs));
+                }
+            }
             // fling 物理衰减：OverScroller 标准阻尼，渲染线程每帧推进
             if (flingPending) {
                 flingPending = false;
