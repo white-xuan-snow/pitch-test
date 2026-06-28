@@ -80,6 +80,8 @@ public class  MainActivity extends AppCompatActivity {
     private Intent savedData;
     private final Handler playbackHandler = new Handler(Looper.getMainLooper());
     private Runnable playbackPollRunnable;
+    /** v7 tvStatus 节流：pitchSink ~86Hz 回调，setText 节流到 50ms 避免高频文本测量 */
+    private long lastStatusTextMs = 0;
 
     private enum SessionState { IDLE, RECORDING, PLAYING }
 
@@ -283,9 +285,11 @@ public class  MainActivity extends AppCompatActivity {
         rawSrc.setOnComplete(() -> runOnUiThread(this::onFileDecodeComplete));
 
         // 解码远超实时，用样本计数生成 0 起始时间戳
+        // v7 修复：步长必须与 PitchPipeline dispatcher 的 hop 一致（512），
+        // 否则事件时间戳会以 2x 真实音频时间推进，导致回放时曲线滞后音频 50%。
         final AtomicLong sampleCounter = new AtomicLong(0);
         final LongSupplier audioClock = () ->
-                sampleCounter.getAndAdd(1024) * 1000L / 44100;
+                sampleCounter.getAndAdd(512) * 1000L / 44100;
 
         // 包装 FileDecodeSource：每帧先写缓存，再 VoiceFilter 过滤送管线
         final AudioSource wrapped = new AudioSource() {
@@ -369,8 +373,14 @@ public class  MainActivity extends AppCompatActivity {
         pianoRoll.setWaveform(cachedWavFile);
         playbackEngine = new PlaybackEngine(cachedWavFile, snap, ev ->
                 runOnUiThread(() -> {
-                    tvStatus.setText(ev.toString());
+                    // v7：setHighlightMidi 保持实时（键盘高亮需与音频同步），
+                    // tvStatus.setText 节流到 50ms（~20Hz），避免 86Hz 文本测量拖累 UI 线程
                     pianoRoll.setHighlightMidi(ev.isVoiced() ? ev.getMidi() : -1);
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastStatusTextMs >= 50) {
+                        lastStatusTextMs = now;
+                        tvStatus.setText(ev.toString());
+                    }
                 }));
         // 同步音频总时长给卷帘，用于播放模式拖动边界钳制（不能拖过缓存末尾）
         pianoRoll.setDurationMs(playbackEngine.getDurationMs());
@@ -486,7 +496,9 @@ public class  MainActivity extends AppCompatActivity {
         startPlaybackPositionPolling();
     }
 
-    /** 8ms 轮询播放位置 → 同步时间轴进度条；同时兜底检测播放结束。 */
+    /** 16ms 轮询播放位置 → 同步时间轴进度条；同时兜底检测播放结束。
+     *  v7：8ms→16ms（60Hz 足够进度条刷新，减少 UI 线程 invalidate 负载）。
+     *  PianoRollView 已通过 positionProvider 每帧拉取位置（120fps），不依赖此轮询。 */
     private void startPlaybackPositionPolling() {
         stopPlaybackPositionPolling();
         playbackPollRunnable = new Runnable() {
@@ -500,7 +512,7 @@ public class  MainActivity extends AppCompatActivity {
                     // PianoRollView 已通过 positionProvider 每帧拉取位置（120fps），
                     // 此处仅同步时间轴进度条
                     timelineBar.setPosition(pos);
-                    playbackHandler.postDelayed(this, 8);
+                    playbackHandler.postDelayed(this, 16);
                 } else if (playbackEngine != null) {
                     // 兜底：completion callback 失效时，靠 isPlaying() 检测自然结束
                     // 仅当播放位置已到末尾才视为自然结束（避免暂停时误触发复位）
@@ -521,7 +533,7 @@ public class  MainActivity extends AppCompatActivity {
                 }
             }
         };
-        playbackHandler.postDelayed(playbackPollRunnable, 8);
+        playbackHandler.postDelayed(playbackPollRunnable, 16);
     }
 
     private void stopPlaybackPositionPolling() {

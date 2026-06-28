@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -121,6 +122,16 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private final Paint keyBlackBotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keyShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keyHighlightStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // v7 缓存：钢琴键渐变 + 颜色，避免每帧 40+ 次 LinearGradient 分配 + getColor 资源查找
+    private LinearGradient whiteKeyGradient;
+    private LinearGradient blackKeyGradient;
+    private float cachedGradientKeyHeight = -1f;
+    private final Matrix shaderMatrix = new Matrix();
+    private int colorKeyWhiteHi;
+    private int colorKeyWhite;
+    private int colorKeyBlackHi;
+    private int colorKeyBlack;
+    private int colorKeyBlackShadow;
 
     // ---- 状态 ----
     private final ArrayBlockingQueue<PitchEvent> eventQueue = new ArrayBlockingQueue<>(QUEUE_CAP);
@@ -196,6 +207,12 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         colorTextSecondary = context.getColor(R.color.text_secondary);
         colorAccentCyan = context.getColor(R.color.accent_cyan);
         colorAccentAmber = context.getColor(R.color.accent_amber);
+        // v7 缓存琴键颜色（避免每帧 40+ 次 getColor 资源查找）
+        colorKeyWhiteHi = context.getColor(R.color.key_white_highlight);
+        colorKeyWhite = context.getColor(R.color.key_white);
+        colorKeyBlackHi = context.getColor(R.color.key_black_highlight);
+        colorKeyBlack = context.getColor(R.color.key_black);
+        colorKeyBlackShadow = context.getColor(R.color.key_black_shadow);
 
         // 加载尺寸资源
         labelWidth = getResources().getDimension(R.dimen.roll_label_width);
@@ -883,14 +900,27 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         }
 
         // 7. 绘制音高曲线（在背景和音高线之上）
-        drawCurve(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs, w);
+        // v7 优化：每帧只拷贝一次 allEvents 快照，二分查找裁剪可视区间，O(N)→O(visible)
+        List<PitchEvent> snapshot;
+        synchronized (allEvents) {
+            snapshot = new ArrayList<>(allEvents);
+        }
+        float leftSpanPx = playheadX - (labelWidth - 50);
+        float rightSpanPx = (w + 50) - playheadX;
+        long minTimeMs = (long) (viewLatestMs - leftSpanPx / pxPerMs - 50);
+        long maxTimeMs = (long) (viewLatestMs + rightSpanPx / pxPerMs + 50);
+        int startIdx = lowerBoundTime(snapshot, minTimeMs);
+        int endIdx = upperBoundTime(snapshot, maxTimeMs);
+
+        drawCurve(c, playheadX, yOffset, keyHeight, hi, pxPerMs, viewLatestMs, w,
+                snapshot, startIdx, endIdx);
 
         // 8. 游标（定位轴）—— 在音高曲线上，但在音频波形图下
         c.drawRect(playheadX - 8f, waveformHeight, playheadX + 8f, h, glowPaint);     // 辉光
         c.drawRect(playheadX - 1f, waveformHeight, playheadX + 1f, h, playheadPaint); // 主线
 
-        // 9. 播放头交点音高标签
-        drawIntersectionLabel(c, playheadX, yOffset, keyHeight, lo, hi, pxPerMs, viewLatestMs);
+        // 9. 播放头交点音高标签（复用同一 snapshot，二分查找最近事件）
+        drawIntersectionLabel(c, playheadX, yOffset, keyHeight, hi, snapshot, viewLatestMs);
 
         // 10. 顶部音频波形图（固定上侧，在定位轴之上、钢琴键之下）
         drawWaveform(c, w, waveformHeight);
@@ -909,11 +939,18 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
      * 绘制左侧钢琴键（最顶层，覆盖波形左侧）。
      * 白键全高全宽；黑键高度 70% 居中跨行（上下各留 15% 由两侧白键填补），左对齐 60% 宽。
      * 高亮：highlightMidi=青色（播放跟踪），sustainedHighlightMidi=琥珀色（手动按键，直到按其他键）。
+     *
+     * <p>v7 优化：缓存 LinearGradient + 颜色，仅在 keyHeight 变化时重建渐变，
+     * 用 Matrix.setTranslate 平移到各键位置，避免每帧 40+ 次渐变分配 + getColor 资源查找。
      */
     private void drawPianoKeys(Canvas c, int h, int hi, int numKeys,
             float keyHeight, float yOffset, float density) {
         float corner = 2f * density;
+        // 确保 LinearGradient 缓存与当前 keyHeight 一致（scale 变化时重建）
+        ensureKeyGradients(keyHeight);
+
         // 先画所有白键（全高全宽，自然填补黑键上下空隙）
+        keyWhitePaint.setShader(whiteKeyGradient);
         for (int i = 0; i < numKeys; i++) {
             int midi = hi - i; // 高音在顶部
             float y = yOffset + i * keyHeight;
@@ -921,16 +958,13 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             if (isBlackKey(midi)) continue; // 黑键稍后画
             String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
             float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
-            // 白键：全宽，渐变填充
-            LinearGradient wgGrad = new LinearGradient(0, y, 0, y + keyHeight,
-                    getContext().getColor(R.color.key_white_highlight),
-                    getContext().getColor(R.color.key_white), Shader.TileMode.CLAMP);
-            keyWhitePaint.setShader(wgGrad);
+            // 白键：全宽，平移缓存的渐变到当前 y
+            shaderMatrix.setTranslate(0, y);
+            whiteKeyGradient.setLocalMatrix(shaderMatrix);
             c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyWhitePaint);
-            keyWhitePaint.setShader(null);
             c.drawRect(0, y + keyHeight - 2f, labelWidth, y + keyHeight, keyWhiteBotPaint);
             labelPaint.setTextAlign(Paint.Align.RIGHT);
-            labelPaint.setColor(getContext().getColor(R.color.key_black_shadow));
+            labelPaint.setColor(colorKeyBlackShadow);
             c.drawText(noteName, labelWidth - 8f, textY, labelPaint);
             labelPaint.setColor(colorTextSecondary); // 恢复原色
             // 持续高亮（琥珀色，手动按键）：描边 + 半透明填充
@@ -954,7 +988,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             }
             c.drawRect(0, y, labelWidth, y + keyHeight, keyBorderPaint);
         }
+        keyWhitePaint.setShader(null);
+
         // 再画所有黑键（嵌进两个白键之间，高度 70% 居中跨行）
+        keyBlackPaint.setShader(blackKeyGradient);
         for (int i = 0; i < numKeys; i++) {
             int midi = hi - i;
             float y = yOffset + i * keyHeight;
@@ -969,15 +1006,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             float textY = bkY + bkH / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
             // 投影
             c.drawRect(bkX, bkY + bkH - 1f, bkX + bkW, bkY + bkH + 2f, keyShadowPaint);
-            // 3D 渐变
-            LinearGradient bgGrad = new LinearGradient(0, bkY, 0, bkY + bkH,
-                    new int[]{getContext().getColor(R.color.key_black_highlight),
-                              getContext().getColor(R.color.key_black),
-                              getContext().getColor(R.color.key_black_shadow)},
-                    new float[]{0f, 0.3f, 1f}, Shader.TileMode.CLAMP);
-            keyBlackPaint.setShader(bgGrad);
+            // 3D 渐变：平移缓存的渐变到当前 bkY
+            shaderMatrix.setTranslate(0, bkY);
+            blackKeyGradient.setLocalMatrix(shaderMatrix);
             c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyBlackPaint);
-            keyBlackPaint.setShader(null);
             labelTextPaint.setTextAlign(Paint.Align.LEFT);
             c.drawText(noteName, 6f * density, textY, labelTextPaint);
             // 持续高亮（琥珀色，手动按键）
@@ -1000,32 +1032,54 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightStrokePaint);
             }
         }
+        keyBlackPaint.setShader(null);
+    }
+
+    /**
+     * v7 确保白键/黑键 LinearGradient 缓存与当前 keyHeight 一致。
+     * 渐变以 (0,0) 为起点创建，绘制时通过 setLocalMatrix 平移到各键位置。
+     * keyHeight 变化（scale 调整）时重建。
+     */
+    private void ensureKeyGradients(float keyHeight) {
+        if (whiteKeyGradient != null && cachedGradientKeyHeight == keyHeight) return;
+        // 白键渐变：顶部高光 → 底部本色，跨度 = keyHeight
+        whiteKeyGradient = new LinearGradient(0, 0, 0, keyHeight,
+                colorKeyWhiteHi, colorKeyWhite, Shader.TileMode.CLAMP);
+        // 黑键渐变：3 色渐变（高光→本色→阴影），跨度 = keyHeight * 0.7
+        float bkH = keyHeight * 0.7f;
+        blackKeyGradient = new LinearGradient(0, 0, 0, bkH,
+                new int[]{colorKeyBlackHi, colorKeyBlack, colorKeyBlackShadow},
+                new float[]{0f, 0.3f, 1f}, Shader.TileMode.CLAMP);
+        cachedGradientKeyHeight = keyHeight;
     }
 
     /**
      * 绘制音高曲线：相邻 voiced 点直线连接，未发声段断开。
      *
+     * <p>v7 优化：接收外部传入的 snapshot 和可视区间 [startIdx, endIdx)，
+     * 避免每帧全量拷贝 + 全量遍历，O(N)→O(visible)。
+     *
      * @param screenW 屏幕宽度，用于控制曲线右侧可视边界
      *               （播放模式下曲线可延伸到屏幕右侧，呈现"从右侧滚入"效果）
      */
     private void drawCurve(Canvas c, float playheadX, float yOffset,
-            float keyHeight, int lo, int hi, float pxPerMs, long viewLatestMs, int screenW) {
-        List<PitchEvent> snapshot;
-        synchronized (allEvents) {
-            snapshot = new ArrayList<>(allEvents);
-        }
+            float keyHeight, int hi, float pxPerMs, long viewLatestMs, int screenW,
+            List<PitchEvent> snapshot, int startIdx, int endIdx) {
+        if (startIdx >= endIdx) return;
 
         // 可视边界：左侧不超过琴键标签，右侧延伸到屏幕宽度（允许未来曲线滚入）
         float xMin = labelWidth - 50;
         float xMax = screenW + 50;
 
-        // v7 第一遍预扫描：检测声区切换点（仅基于相邻发声事件，与 x 范围无关）
-        // 切换点 T = 首个新声区事件的时间戳；记录 (T, oldReg, newReg)
+        // v7 预扫描声区切换点：仅在 [startIdx-1, endIdx) 范围内扫描（含左边界外 1 个事件
+        // 以捕获恰好在可视窗口左边缘外的切换点，保证过渡颜色连续）
+        int scanStart = Math.max(0, startIdx - 1);
         List<Long> switchTimes = new ArrayList<>();
         List<Register> switchOld = new ArrayList<>();
         List<Register> switchNew = new ArrayList<>();
         PitchEvent prevVoiced = null;
-        for (PitchEvent ev : snapshot) {
+        for (int i = scanStart; i < endIdx; i++) {
+            PitchEvent ev = snapshot.get(i);
             if (!ev.isVoiced()) {
                 prevVoiced = null;
                 continue;
@@ -1038,10 +1092,11 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             prevVoiced = ev;
         }
 
-        // v7 第二遍绘制：逐段画线（每段独立颜色 + alpha），支持声区颜色混合过渡
+        // 绘制：逐段画线（每段独立颜色 + alpha），仅遍历可视区间
         float prevX = 0, prevY = 0;
         boolean hasPrev = false;
-        for (PitchEvent ev : snapshot) {
+        for (int i = startIdx; i < endIdx; i++) {
+            PitchEvent ev = snapshot.get(i);
             float x = playheadX - (viewLatestMs - ev.getTimeMs()) * pxPerMs;
             if (x < xMin || x > xMax) {
                 hasPrev = false;  // 越界：断开线段
@@ -1059,9 +1114,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             float y = yOffset + (rowIdx + fracY) * keyHeight;
 
             if (hasPrev) {
-                // v7 透明度：增强对比度，prob<0.3 完全透明，prob≥0.7 完全不透明
                 float alpha = ConfidenceAlpha.toAlpha((float) ev.getProbability());
-                // v7 声区颜色：考虑 100ms 过渡窗口内的混合
                 int color = computeEventColor(ev, switchTimes, switchOld, switchNew);
                 curvePaint.setColor(color);
                 curvePaint.setAlpha((int) (alpha * 255));
@@ -1091,7 +1144,6 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         if (switchTimes.isEmpty()) return baseColor;
 
         long t = ev.getTimeMs();
-        // 找最近的切换点（在 ±50ms 窗口内）
         long bestDist = Long.MAX_VALUE;
         int bestIdx = -1;
         for (int i = 0; i < switchTimes.size(); i++) {
@@ -1115,24 +1167,40 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         return RegisterColorUtils.mixColor(oldColor, newColor, ratio);
     }
 
-    /** 在播放头与曲线交点处绘制音高标签。 */
+    /**
+     * 在播放头与曲线交点处绘制音高标签。
+     *
+     * <p>v7 优化：接收外部传入的 snapshot，用二分查找定位最接近 referenceMs 的事件，
+     * 仅扫描附近少量候选，避免全量遍历。
+     */
     private void drawIntersectionLabel(Canvas c, float playheadX, float yOffset,
-            float keyHeight, int lo, int hi, float pxPerMs, long referenceMs) {
-        List<PitchEvent> snap;
-        synchronized (allEvents) {
-            snap = new ArrayList<>(allEvents);
+            float keyHeight, int hi, List<PitchEvent> snapshot, long referenceMs) {
+        if (snapshot.isEmpty()) {
+            highlightMidi = -1;
+            return;
         }
+
+        // 二分查找 referenceMs 的插入位置，向左右扫描最近的 voiced 事件
+        int idx = lowerBoundTime(snapshot, referenceMs);
         PitchEvent closest = null;
-        float minDist = Float.MAX_VALUE;
-        for (PitchEvent ev : snap) {
+        long bestDist = Long.MAX_VALUE;
+        // 向左扫描
+        for (int i = idx - 1; i >= 0; i--) {
+            PitchEvent ev = snapshot.get(i);
             if (!ev.isVoiced()) continue;
-            float x = playheadX - (referenceMs - ev.getTimeMs()) * pxPerMs;
-            float d = Math.abs(x - playheadX);
-            if (d < minDist) {
-                minDist = d;
-                closest = ev;
-            }
+            long d = Math.abs(ev.getTimeMs() - referenceMs);
+            if (d < bestDist) { bestDist = d; closest = ev; }
+            break;  // 只取最近的一个 voiced（更远的必然距离更大）
         }
+        // 向右扫描
+        for (int i = idx; i < snapshot.size(); i++) {
+            PitchEvent ev = snapshot.get(i);
+            if (!ev.isVoiced()) continue;
+            long d = Math.abs(ev.getTimeMs() - referenceMs);
+            if (d < bestDist) { bestDist = d; closest = ev; }
+            break;
+        }
+
         if (closest == null) {
             highlightMidi = -1;
             return;
@@ -1158,6 +1226,28 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         c.drawText(text, bg.left + pad,
                 y - pad / 2f - (labelTextPaint.ascent() + labelTextPaint.descent()) / 2f,
                 labelTextPaint);
+    }
+
+    /** 二分查找：第一个 event.getTimeMs() >= t 的索引，不存在则返回 size()。 */
+    private static int lowerBoundTime(List<PitchEvent> events, long t) {
+        int lo = 0, hi = events.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (events.get(mid).getTimeMs() < t) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    /** 二分查找：第一个 event.getTimeMs() > t 的索引，不存在则返回 size()。 */
+    private static int upperBoundTime(List<PitchEvent> events, long t) {
+        int lo = 0, hi = events.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (events.get(mid).getTimeMs() <= t) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
 
     /** 绘制顶部波形概览条。 */

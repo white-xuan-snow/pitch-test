@@ -545,6 +545,19 @@ v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅
 | `app/.../MainActivity.java` | 平滑链减弱 |
 | `app/.../PianoRollView.java` | drawCurve 改用 drawLine + 透明度/颜色混合 |
 
+### v7.1 修复：音画同步 + 回放卡顿
+
+**问题1（文件导入曲线慢）**：`audioClock` 步长 1024 与 PitchPipeline dispatcher hop=512 不匹配，事件时间戳以 2x 真实音频时间推进，回放时曲线滞后音频 50%。
+**修复**：`MainActivity.startFile()` 的 `audioClock` 步长 1024→512，与 hop 对齐。
+
+**问题2（回放卡顿，非 120fps）**：每帧 O(N) 全量拷贝 + 遍历（长录音 15000 事件时每帧 30000 拷贝 + 45000 迭代）+ drawPianoKeys 每帧 40+ 次 LinearGradient 分配。
+**修复**（全量优化）：
+- `renderFrame` 每帧只拷贝一次 snapshot，`drawCurve` + `drawIntersectionLabel` 共享
+- 二分查找裁剪可视区间（`lowerBoundTime`/`upperBoundTime`），O(N)→O(visible)
+- `drawIntersectionLabel` 二分查找最近事件，仅扫描相邻候选
+- `drawPianoKeys` 缓存 5 个颜色为字段 + 2 个 LinearGradient（仅 keyHeight 变化时重建），用 `Matrix.setTranslate` 平移到各键位置
+- UI 线程节流：进度轮询 8ms→16ms（60Hz），`tvStatus.setText` 节流 50ms（`setHighlightMidi` 保持实时）
+
 ## 构建
 
 ```bash
