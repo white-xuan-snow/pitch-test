@@ -40,13 +40,13 @@ public class AppSettings {
     public static final float DEFAULT_HIGH_CUT = 1000f;
     public static final float DEFAULT_PROB_THRESHOLD = 0.9f;
     public static final int DEFAULT_MEDIAN_WINDOW = 5;
-    public static final float DEFAULT_ONE_EURO_MIN_CUTOFF = 0.8f;
-    public static final float DEFAULT_ONE_EURO_BETA = 0.03f;
+    public static final float DEFAULT_ONE_EURO_MIN_CUTOFF = 0.5f;
+    public static final float DEFAULT_ONE_EURO_BETA = 0.02f;
     public static final float DEFAULT_SCROLL_SPEED = 100f;
     public static final float DEFAULT_KEY_HEIGHT = 28f;
     public static final float DEFAULT_SCALE = 1.0f;
     public static final long DEFAULT_FREEZE_DELAY_MS = 1000L;
-    public static final float DEFAULT_CREPE_CONFIDENCE_THRESHOLD = 0.4f;   // v6 Task 13：CREPE 置信度门限默认值
+    public static final float DEFAULT_CREPE_CONFIDENCE_THRESHOLD = 0.3f;   // v7：放宽 0.4→0.3，减少异常音高过滤
     public static final boolean DEFAULT_REGISTER_DISPLAY_ENABLED = true;   // v6 Task 13：声区显示默认开启
 
     public AppSettings(Context context) {

@@ -26,9 +26,7 @@ import com.echovale.dsp.pipeline.PitchPipeline;
 import com.echovale.dsp.register.RegisterClassifier;
 import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.smooth.ConfidenceFilter;
-import com.echovale.dsp.smooth.MedianPitchSmoother;
 import com.echovale.dsp.smooth.MinDurationFilter;
-import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
 import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
@@ -202,14 +200,14 @@ public class CaptureService extends Service {
         };
 
         final long startTimeMs = SystemClock.elapsedRealtime();
-        // v6 Task 10.3 平滑链顺序：ConfidenceFilter → MinDurationFilter → Median → Octave → OneEuro
+        // v7 平滑链减弱：移除 Median 和 Octave，仅保留轻度 OneEuro，保留更多细节
+        // v6 原链：ConfidenceFilter → MinDuration → Median(5) → Octave → OneEuro(1.0, 0.05)
+        // v7 新链：ConfidenceFilter(0.3) → MinDuration → OneEuro(0.5, 0.02)
         float cThreshold = confidenceThreshold;
         List<PitchSmoother> chain = Arrays.asList(
                 new ConfidenceFilter(cThreshold),
                 new MinDurationFilter(),
-                new MedianPitchSmoother(0.0, 5),
-                new OctaveConsistencyFilter(),
-                new OneEuroPitchSmoother(1.0, 0.05));
+                new OneEuroPitchSmoother(0.5, 0.02));
         // v6 Task 10：注入 CREPE 检测器；模型不可用时回退 YIN（det=null）
         CrepePitchDetector crepe = new CrepePitchDetector(this);
         PitchDetector det;

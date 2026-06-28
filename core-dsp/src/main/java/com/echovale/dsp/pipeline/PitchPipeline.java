@@ -45,7 +45,10 @@ public class PitchPipeline {
     private static final int QUEUE_CAPACITY = 64;   // D22
     private static final float SAMPLE_RATE = 44100f;
     private static final int BUFFER_SIZE = 2048;
-    private static final int OVERLAP = 1024;
+    /** v7：overlap 1536 → hop=512（≈11.6ms），配合 CrepeSlidingBuffer 滑动窗口推理。 */
+    private static final int OVERLAP = 1536;
+    /** v7：每次只传 hop 个新样本给 CREPE，由其内部滑动窗口累积推理。 */
+    private static final int CREPE_HOP = BUFFER_SIZE - OVERLAP;
 
     private final AudioSource source;
     private final List<PitchSmoother> chain;
@@ -130,12 +133,16 @@ public class PitchPipeline {
         if (detector != null) {
             // 自定义检测器路径（如 CREPE）：自定义 AudioProcessor 调用
             // detector.acceptFrame + poll，再过平滑链与声区分类。
-            // buffer 可能为 2048 样本，CREPE 内部自行处理 >1024 的输入。
+            // v7：只传末尾 hop 个新样本给 CREPE，由其内部滑动窗口累积到 1024 后推理。
+            //     classifier 仍接收完整 buffer 做 FFT（频率分辨率需要更长窗口）。
             dispatcher.addAudioProcessor(new AudioProcessor() {
                 @Override
                 public boolean process(AudioEvent audioEvent) {
                     float[] buffer = audioEvent.getFloatBuffer();
-                    detector.acceptFrame(buffer);
+                    // 只提取末尾 hop 个新样本传给 CREPE（滑动窗口模式）
+                    float[] newSamples = new float[CREPE_HOP];
+                    System.arraycopy(buffer, BUFFER_SIZE - CREPE_HOP, newSamples, 0, CREPE_HOP);
+                    detector.acceptFrame(newSamples);
                     long ts = clock.getAsLong();
                     Optional<PitchDetection> result = detector.poll();
                     PitchDetection det = result.orElse(PitchDetection.unvoiced(ts));

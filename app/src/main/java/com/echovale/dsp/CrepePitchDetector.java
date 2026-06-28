@@ -19,17 +19,18 @@ import java.util.Optional;
  * 纯数学部分（argmax + 抛物线插值 + bin→频率）抽到 {@link CrepeMath}，已在 core-dsp
  * 用 TDD 单元测试覆盖。
  *
- * <h3>数据流</h3>
+ * <h3>数据流（v7 滑动窗口）</h3>
  * <pre>
- *   acceptFrame(1024@44.1k)  ──▶  Resampler16k  ──▶  ≈371@16k 累积进环形缓冲
+ *   acceptFrame(hop@44.1k)  ──▶  Resampler16k  ──▶  ≈hop*16/44.1@16k 追加进环形缓冲
  *                                                       │
- *                                  缓冲 ≥ 1024 时取末 1024 样本
+ *                                  缓冲满 1024 后，每次追加都取最新 1024 样本
  *                                                       ▼
- *                                  归一化（除以最大绝对值）─▶ Interpreter.run
+ *                                  归一化（z-score）─▶ Interpreter.run
  *                                                       ▼
  *                                  [1][360] 概率 ──▶ CrepeMath.decode ──▶ poll()
  * </pre>
- * 大约每 3 帧（≈43fps / 3 ≈ 14Hz）触发一次推理。
+ * v7 改为滑动窗口：每次 acceptFrame（hop=512@44.1k，≈11.6ms）触发一次推理，
+ * 相比 v6 的累积 2 帧才推理（≈46ms），细节提升 4 倍。
  *
  * <h3>容错</h3>
  * 模型加载失败时置 {@code fallback = true} 并打日志，不抛异常，调用方可通过
@@ -56,9 +57,10 @@ public class CrepePitchDetector implements PitchDetector {
     private Interpreter interpreter;
     private volatile boolean fallback = false;
 
-    /** 16kHz PCM 累积缓冲（重采样后写入）。够装约 3 帧 ≈ 1113 样本 + 余量。 */
-    private final float[] buffer = new float[MODEL_INPUT_SIZE * 2];
-    private int bufferSize = 0;
+    /** 16kHz 滑动窗口环形缓冲（容量=MODEL_INPUT_SIZE=1024）。v7 改为滑动窗口推理。 */
+    private final CrepeSlidingBuffer slidingBuffer = new CrepeSlidingBuffer(MODEL_INPUT_SIZE);
+    /** 复用的推理输入数组（避免每帧分配）。 */
+    private final float[] inputFrame = new float[MODEL_INPUT_SIZE];
 
     /** 最近一次推理结果；poll() 取走后清空（消费语义，避免管线重复发事件）。 */
     private volatile Optional<PitchDetection> latest = Optional.empty();
@@ -101,20 +103,18 @@ public class CrepePitchDetector implements PitchDetector {
 
         // 44.1kHz → 16kHz 线性重采样（core-dsp 提供）
         float[] resampled = Resampler16k.resample(samples);
-        appendToBuffer(resampled);
-        if (bufferSize < MODEL_INPUT_SIZE) {
+        // 滑动窗口：追加新样本，旧样本自动滑出
+        slidingBuffer.append(resampled);
+        // 初始填充期（缓冲未满）跳过推理，避免短样本垃圾结果
+        if (!slidingBuffer.isFull()) {
             return;
         }
 
-        // 取末 1024 样本作为推理输入，重置缓冲开始下一窗口
-        int start = bufferSize - MODEL_INPUT_SIZE;
-        float[] input = new float[MODEL_INPUT_SIZE];
-        System.arraycopy(buffer, start, input, 0, MODEL_INPUT_SIZE);
-        bufferSize = 0;
+        // 取最新 1024 样本作为推理输入（复用 inputFrame 避免分配）
+        slidingBuffer.snapshot(inputFrame);
+        normalize(inputFrame);
 
-        normalize(input);
-
-        float[][] inputTensor = new float[][]{input};
+        float[][] inputTensor = new float[][]{inputFrame};
         float[][] outputTensor = new float[1][MODEL_OUTPUT_SIZE];
         try {
             interpreter.run(inputTensor, outputTensor);
@@ -125,18 +125,6 @@ public class CrepePitchDetector implements PitchDetector {
         } catch (Exception e) {
             Log.e(TAG, "CREPE 推理失败: " + e.getMessage(), e);
         }
-    }
-
-    /** 把重采样后的样本追加到累积缓冲；缓冲将满时丢弃最旧样本（防御性，正常不触发）。 */
-    private void appendToBuffer(float[] resampled) {
-        int needed = bufferSize + resampled.length;
-        if (needed > buffer.length) {
-            int drop = needed - buffer.length;
-            System.arraycopy(buffer, drop, buffer, 0, bufferSize - drop);
-            bufferSize -= drop;
-        }
-        System.arraycopy(resampled, 0, buffer, bufferSize, resampled.length);
-        bufferSize += resampled.length;
     }
 
     /**
@@ -168,15 +156,9 @@ public class CrepePitchDetector implements PitchDetector {
     /**
      * 返回最近一次推理结果，<b>不清空</b>（peek 语义）。
      *
-     * <p>原因：{@link #acceptFrame} 每 ~23ms 调用一次（TarsosDSP hop=1024@44.1k），
-     * 但推理每 ~46ms 才触发一次（需累积 2 帧 743@16k 样本达 1024 阈值）。
-     * 原消费语义（取走后清空 latest）导致 poll() 交替返回 PRESENT/EMPTY，
-     * 管线把 EMPTY 填充为 unvoiced，帧序列呈 U,V,U,V 交替模式，
-     * {@code MinDurationFilter} 因连续 voiced <3 帧而丢弃所有检测。
-     *
-     * <p>peek 语义保证 poll() 每次都返回最近一次推理结果，平滑链看到连续 voiced 帧。
-     * 当音频变静音时，CREPE 输出 unvoiced/低 prob，latest 自然更新为 unvoiced，
-     * peek 返回 unvoiced，行为正确。
+     * <p>v7 滑动窗口模式下 acceptFrame 每次都触发推理（11.6ms/次），poll() 同样频率
+     * 返回最新结果。peek 语义保证平滑链看到连续 voiced 帧，避免 MinDurationFilter 误判。
+     * 当音频变静音时，CREPE 输出 unvoiced/低 prob，latest 自然更新为 unvoiced。
      */
     @Override
     public Optional<PitchDetection> poll() {
@@ -193,7 +175,8 @@ public class CrepePitchDetector implements PitchDetector {
             }
             interpreter = null;
         }
-        bufferSize = 0;
+        // interpreter 已置 null，acceptFrame 会直接 return；滑动缓冲状态无关紧要。
+        // 若实例被复用（不推荐），新的音频流会通过 append 自然滑出旧样本。
         latest = Optional.empty();
     }
 }

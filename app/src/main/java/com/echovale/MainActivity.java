@@ -35,9 +35,7 @@ import com.echovale.dsp.queue.ClipBuffer;
 import com.echovale.dsp.register.RegisterClassifier;
 import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.smooth.ConfidenceFilter;
-import com.echovale.dsp.smooth.MedianPitchSmoother;
 import com.echovale.dsp.smooth.MinDurationFilter;
-import com.echovale.dsp.smooth.OctaveConsistencyFilter;
 import com.echovale.dsp.smooth.OneEuroPitchSmoother;
 import com.echovale.dsp.smooth.PitchSmoother;
 import com.echovale.dsp.source.AudioSource;
@@ -310,12 +308,12 @@ public class  MainActivity extends AppCompatActivity {
             public SourceKind kind() { return rawSrc.kind(); }
         };
 
-        // v6 Task 10.3 平滑链顺序：ConfidenceFilter → MinDurationFilter → Median → Octave → OneEuro
+        // v7 平滑链减弱：移除 Median 和 Octave，仅保留轻度 OneEuro，保留更多细节
+        // v6 原链：ConfidenceFilter → MinDuration → Median(window) → Octave → OneEuro
+        // v7 新链：ConfidenceFilter(settings) → MinDuration → OneEuro(settings, 默认 0.5/0.02)
         List<PitchSmoother> chain = Arrays.asList(
                 confidenceFilter,
                 new MinDurationFilter(),
-                new MedianPitchSmoother(0.0, settings.getMedianWindow()),
-                new OctaveConsistencyFilter(),
                 new OneEuroPitchSmoother(settings.getOneEuroMinCutoff(), settings.getOneEuroBeta()));
         pipe = new PitchPipeline(
                 wrapped,

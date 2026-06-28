@@ -457,6 +457,94 @@ v6 在原 YIN 引擎基础上引入 CREPE 神经网络音高检测与声区可�
 
 > 关键修复：`RegisterClassifier` 的频谱特征依赖原始音频帧，`PitchPipeline` 在 YIN 与 CREPE 两条路径的 `classifier.classify(pe)` 之前均调用 `classifier.acceptAudioFrame(...)` 喂入当前帧；`VoiceRegisterClassifier` 接口以 default 方法声明 `acceptAudioFrame`，向后兼容 `NoOpClassifier` 等不消耗音频的实现。
 
+## v7 音高曲线质量提升
+
+v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅、细节、对比度、颜色过渡"。
+
+### 改进总览
+
+| 维度 | v6 | v7 |
+|------|------|------|
+| CREPE 推理频率 | ~46ms（累积 2 帧才推理） | ~11.6ms（hop=512 滑动窗口，每次都推理） |
+| 平滑链 | ConfidenceFilter(0.4)→MinDuration→Median(5)→Octave→OneEuro(1.0,0.05) | ConfidenceFilter(0.3)→MinDuration→OneEuro(0.5,0.02) |
+| 透明度映射 | alpha=min(1, prob/0.9)（对比度弱） | alpha=clamp((prob-0.3)/0.4)（低置信完全透明，高置信完全不透明） |
+| 声区颜色 | 7 种差异色硬切换 | 暖→冷渐变（红→浅红→橙黄→黄绿→青绿→蓝）+ 100ms 重叠混合过渡 |
+
+### 1. CREPE 滑动窗口推理
+
+**问题**：v6 累积 2 帧（~46ms）才推理一次，细节不足；且每次推理后重置缓冲，丢失历史样本。
+
+**方案**：新增 `CrepeSlidingBuffer`（core-dsp 纯 Java，环形缓冲，容量 1024@16k）。`CrepePitchDetector.acceptFrame` 每次只接收 hop 个新样本（512@44.1k → ~186@16k），追加到环形缓冲；缓冲满后每次追加都取最新 1024 样本推理。推理频率从 ~22Hz 提升到 ~86Hz，细节提升 4 倍。
+
+**PitchPipeline 配合**：`OVERLAP` 从 1024 改为 1536（hop = 2048-1536 = 512），`process()` 只从 buffer 末尾提取 512 个新样本传给 detector（而非整个 2048 buffer）。
+
+### 2. 平滑链减弱
+
+**问题**：v6 的 Median(5) + Octave 双重平滑抹掉快速音高变化细节，曲线过于平滑。
+
+**方案**：移除 `MedianPitchSmoother` 和 `OctaveConsistencyFilter`，仅保留 `ConfidenceFilter(0.3)` → `MinDurationFilter` → `OneEuroPitchSmoother(0.5, 0.02)`。OneEuro 参数降低（minCutoff 1.0→0.5, beta 0.05→0.02），保留更多细节与快速变化。
+
+### 3. 透明度增强对比度
+
+**问题**：v6 的 `alpha=min(1, prob/0.9)` 对比度不足，prob=0.3 时 alpha=0.33 仍可见。
+
+**方案**：新增 `ConfidenceAlpha.toAlpha(prob)` 工具类（core-dsp）：prob<0.3 完全透明（不显示），prob≥0.7 完全不透明，中间段线性渐变。低置信度噪声自然消失，高置信度曲线清晰锐利。
+
+### 4. 声区颜色暖→冷渐变
+
+**问题**：v6 的 7 种声区颜色差异大（红/紫/橙/蓝/青/粉），切换处有明显颜色断点。
+
+**方案**：重新设计 `Register` 颜色，按音高从低到高做暖→冷渐变：
+
+| 声区 | 颜色 | 色值 |
+|------|------|------|
+| NONE（未分类） | 中性灰 | 0xFFB0BEC5 |
+| CHEST（真声） | 暖红 | 0xFFE57373 |
+| WEAK_MIX（弱混） | 浅红 | 0xFFEF9A9A |
+| STRONG_MIX（强混） | 橙黄 | 0xFFFFCC80 |
+| FALSETTO（假声） | 黄绿 | 0xFFC5E1A5 |
+| HEAD（头声） | 青绿 | 0xFF80CBC4 |
+| WHISTLE（哨声） | 蓝 | 0xFF64B5F6 |
+
+相邻声区 RGB 距离均 < 80，过渡自然（已由 `RegisterColorGradientTest` 验证）。
+
+### 5. 声区颜色 100ms 重叠混合过渡
+
+**问题**：v6 在声区切换时断开 Path 重画，颜色硬切换。
+
+**方案**：新增 `RegisterColorUtils.mixColor(c1, c2, ratio)` 工具类（core-dsp，ARGB 加权混合）。`PianoRollView.drawCurve` 改为逐段 `drawLine`（每段独立颜色），切换点前后各 50ms 内按时间比例混合两种颜色：
+
+- 切换点 T 前 50ms：颜色从旧色渐变到 50/50 混合
+- 切换点 T 后 50ms：颜色从 50/50 混合渐变到新色
+- 超出 100ms 窗口：用纯声区色
+
+混合公式：`ratio = clamp((t - (T-50)) / 100, 0, 1)`，`color = mixColor(oldColor, newColor, ratio)`。
+
+### 新增工具类与测试
+
+| 类 | 模块 | 作用 | 测试 |
+|----|------|------|------|
+| `CrepeSlidingBuffer` | core-dsp | 环形缓冲滑动窗口 | 8 个测试（容量/溢出/回绕/快照顺序） |
+| `ConfidenceAlpha` | core-dsp | 置信度→透明度映射 | 8 个测试（边界/线性/越界） |
+| `RegisterColorUtils` | core-dsp | ARGB 颜色加权混合 | 7 个测试（ratio/alpha/越界钳制） |
+
+`Register` 颜色方案由 `RegisterColorGradientTest`（5 个测试）验证暖→冷渐变属性与相邻距离。
+
+### 涉及文件
+
+| 文件 | 修改 |
+|------|------|
+| `core-dsp/.../CrepeSlidingBuffer.java` | 新建：环形缓冲 |
+| `core-dsp/.../ConfidenceAlpha.java` | 新建：透明度映射 |
+| `core-dsp/.../RegisterColorUtils.java` | 新建：颜色混合 |
+| `core-dsp/.../Register.java` | 颜色改为暖→冷渐变 |
+| `core-dsp/.../PitchPipeline.java` | OVERLAP=1536，只传 hop 新样本 |
+| `app/.../CrepePitchDetector.java` | 改用 CrepeSlidingBuffer 滑动窗口推理 |
+| `app/.../AppSettings.java` | 默认值：ONE_EURO 0.5/0.02, CREPE 0.3 |
+| `app/.../CaptureService.java` | 平滑链减弱 |
+| `app/.../MainActivity.java` | 平滑链减弱 |
+| `app/.../PianoRollView.java` | drawCurve 改用 drawLine + 透明度/颜色混合 |
+
 ## 构建
 
 ```bash

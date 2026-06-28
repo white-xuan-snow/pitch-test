@@ -6,7 +6,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -26,8 +25,10 @@ import android.widget.OverScroller;
 import java.util.function.LongSupplier;
 
 import com.echovale.R;
+import com.echovale.dsp.register.ConfidenceAlpha;
 import com.echovale.dsp.register.PitchEvent;
 import com.echovale.dsp.register.Register;
+import com.echovale.dsp.register.RegisterColorUtils;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -110,7 +111,6 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     // 交点标签画笔
     private final Paint labelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint labelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path curvePath = new Path();
     // 波形画笔
     private final Paint waveformBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint waveformPlayheadPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1010,12 +1010,6 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
      */
     private void drawCurve(Canvas c, float playheadX, float yOffset,
             float keyHeight, int lo, int hi, float pxPerMs, long viewLatestMs, int screenW) {
-        curvePath.reset();
-        boolean pathStarted = false;
-        float prevX = 0, prevY = 0;
-        Register currentRegister = Register.NONE;  // 当前路径段的声区（用于按声区着色）
-        float currentAlpha = 1f;                    // 当前路径段末点的 alpha（按概率降透明度）
-
         List<PitchEvent> snapshot;
         synchronized (allEvents) {
             snapshot = new ArrayList<>(allEvents);
@@ -1025,74 +1019,100 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         float xMin = labelWidth - 50;
         float xMax = screenW + 50;
 
+        // v7 第一遍预扫描：检测声区切换点（仅基于相邻发声事件，与 x 范围无关）
+        // 切换点 T = 首个新声区事件的时间戳；记录 (T, oldReg, newReg)
+        List<Long> switchTimes = new ArrayList<>();
+        List<Register> switchOld = new ArrayList<>();
+        List<Register> switchNew = new ArrayList<>();
+        PitchEvent prevVoiced = null;
         for (PitchEvent ev : snapshot) {
-            long t = ev.getTimeMs();
-            float x = playheadX - (viewLatestMs - t) * pxPerMs;
-            if (x < xMin || x > xMax) {
-                if (pathStarted) {
-                    // 超出可视范围，绘制已有路径
-                    int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
-                    curvePaint.setColor(color);
-                    curvePaint.setAlpha((int) (currentAlpha * 255));
-                    c.drawPath(curvePath, curvePaint);
-                    curvePath.reset();
-                    pathStarted = false;
-                }
+            if (!ev.isVoiced()) {
+                prevVoiced = null;
                 continue;
             }
+            if (prevVoiced != null && ev.getRegister() != prevVoiced.getRegister()) {
+                switchTimes.add(ev.getTimeMs());
+                switchOld.add(prevVoiced.getRegister());
+                switchNew.add(ev.getRegister());
+            }
+            prevVoiced = ev;
+        }
 
+        // v7 第二遍绘制：逐段画线（每段独立颜色 + alpha），支持声区颜色混合过渡
+        float prevX = 0, prevY = 0;
+        boolean hasPrev = false;
+        for (PitchEvent ev : snapshot) {
+            float x = playheadX - (viewLatestMs - ev.getTimeMs()) * pxPerMs;
+            if (x < xMin || x > xMax) {
+                hasPrev = false;  // 越界：断开线段
+                continue;
+            }
             if (!ev.isVoiced()) {
-                // 未发声：断开曲线
-                if (pathStarted) {
-                    int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
-                    curvePaint.setColor(color);
-                    curvePaint.setAlpha((int) (currentAlpha * 255));
-                    c.drawPath(curvePath, curvePaint);
-                    curvePath.reset();
-                    pathStarted = false;
-                }
+                hasPrev = false;  // 未发声：断开线段
                 continue;
             }
 
             // Y 位置：精确到 cents（midi + cents/100）
             float midiFloat = ev.getMidi() + (float) ev.getCents() / 100f;
             int rowIdx = hi - (int) midiFloat;  // 高音在顶部
-            float fracY = 1f - (midiFloat - (int) midiFloat); // 小数部分 → 偏移
+            float fracY = 1f - (midiFloat - (int) midiFloat);
             float y = yOffset + (rowIdx + fracY) * keyHeight;
 
-            // 概率低降 alpha
-            float prob = (float) ev.getProbability();
-            float alpha = Math.min(1f, prob / 0.9f);
-
-            // 声区切换：刷新当前路径，避免单条 Path 内颜色突变
-            if (pathStarted && ev.getRegister() != currentRegister) {
-                int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
+            if (hasPrev) {
+                // v7 透明度：增强对比度，prob<0.3 完全透明，prob≥0.7 完全不透明
+                float alpha = ConfidenceAlpha.toAlpha((float) ev.getProbability());
+                // v7 声区颜色：考虑 100ms 过渡窗口内的混合
+                int color = computeEventColor(ev, switchTimes, switchOld, switchNew);
                 curvePaint.setColor(color);
-                curvePaint.setAlpha((int) (currentAlpha * 255));
-                c.drawPath(curvePath, curvePaint);
-                curvePath.reset();
-                pathStarted = false;
-            }
-
-            if (!pathStarted) {
-                curvePath.moveTo(x, y);
-                pathStarted = true;
-                currentRegister = ev.getRegister();
-                currentAlpha = alpha;
-            } else {
-                curvePath.lineTo(x, y);
-                currentAlpha = alpha;  // 更新段末点 alpha（单 Path 只能整体一个 alpha）
+                curvePaint.setAlpha((int) (alpha * 255));
+                c.drawLine(prevX, prevY, x, y, curvePaint);
             }
             prevX = x;
             prevY = y;
+            hasPrev = true;
         }
+    }
 
-        if (pathStarted) {
-            int color = (currentRegister == Register.NONE) ? colorAccentCyan : currentRegister.getColor();
-            curvePaint.setColor(color);
-            curvePaint.setAlpha((int) (currentAlpha * 255));
-            c.drawPath(curvePath, curvePaint);
+    /**
+     * v7 计算事件的显示颜色：考虑声区切换点前后 50ms 的颜色混合过渡。
+     *
+     * <p>切换点 T（register 从 oldReg 变为 newReg）附近：
+     * <ul>
+     *   <li>t ∈ [T-50, T]: 比例 ratio = (t-(T-50))/100 ∈ [0, 0.5]，从 oldColor 渐变到 50/50 混合</li>
+     *   <li>t ∈ [T, T+50]: 比例 ratio ∈ [0.5, 1]，从 50/50 混合渐变到 newColor</li>
+     *   <li>超出 ±50ms 窗口：用事件自身声区纯色</li>
+     * </ul>
+     * 多个切换点在范围内时取最近的。
+     */
+    private int computeEventColor(PitchEvent ev,
+            List<Long> switchTimes, List<Register> switchOld, List<Register> switchNew) {
+        Register reg = ev.getRegister();
+        int baseColor = (reg == Register.NONE) ? colorAccentCyan : reg.getColor();
+        if (switchTimes.isEmpty()) return baseColor;
+
+        long t = ev.getTimeMs();
+        // 找最近的切换点（在 ±50ms 窗口内）
+        long bestDist = Long.MAX_VALUE;
+        int bestIdx = -1;
+        for (int i = 0; i < switchTimes.size(); i++) {
+            long dist = Math.abs(t - switchTimes.get(i));
+            if (dist < bestDist && dist <= 50) {
+                bestDist = dist;
+                bestIdx = i;
+            }
         }
+        if (bestIdx < 0) return baseColor;
+
+        long T = switchTimes.get(bestIdx);
+        float ratio = (t - (T - 50)) / 100f;
+        if (ratio < 0f) ratio = 0f;
+        if (ratio > 1f) ratio = 1f;
+
+        int oldColor = (switchOld.get(bestIdx) == Register.NONE)
+                ? colorAccentCyan : switchOld.get(bestIdx).getColor();
+        int newColor = (switchNew.get(bestIdx) == Register.NONE)
+                ? colorAccentCyan : switchNew.get(bestIdx).getColor();
+        return RegisterColorUtils.mixColor(oldColor, newColor, ratio);
     }
 
     /** 在播放头与曲线交点处绘制音高标签。 */
