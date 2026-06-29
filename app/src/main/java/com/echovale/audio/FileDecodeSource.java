@@ -41,6 +41,7 @@ public class FileDecodeSource implements AudioSource {
     private Thread decodeThread;
     private Consumer<String> onError;
     private Runnable onComplete;
+    private Consumer<Long> onDurationKnown;  // v7.2 需求 4：音频总时长已知回调（毫秒）
 
     public FileDecodeSource(Context context, Uri uri) {
         this.context = context.getApplicationContext();
@@ -55,6 +56,11 @@ public class FileDecodeSource implements AudioSource {
     /** 设置解码完成回调（在解码线程触发，调用方应切到主线程）。 */
     public void setOnComplete(Runnable cb) {
         this.onComplete = cb;
+    }
+
+    /** v7.2 需求 4：设置音频总时长已知回调（毫秒，selectTrack 后即触发）。 */
+    public void setOnDurationKnown(Consumer<Long> cb) {
+        this.onDurationKnown = cb;
     }
 
     @Override
@@ -94,6 +100,13 @@ public class FileDecodeSource implements AudioSource {
             extractor.selectTrack(trackIdx);
             MediaFormat inFmt = extractor.getTrackFormat(trackIdx);
             String mime = inFmt.getString(MediaFormat.KEY_MIME);
+            // v7.2 需求 4：selectTrack 后即可获取总时长，通知 UI 进度条右侧时间
+            if (onDurationKnown != null && inFmt.containsKey(MediaFormat.KEY_DURATION)) {
+                long durationMs = inFmt.getLong(MediaFormat.KEY_DURATION) / 1000L;
+                if (durationMs > 0) {
+                    onDurationKnown.accept(durationMs);
+                }
+            }
 
             codec = MediaCodec.createDecoderByType(mime);
             codec.configure(inFmt, null, null, 0);

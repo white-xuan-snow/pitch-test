@@ -28,6 +28,10 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 
+    <!-- TimelineBar 录制按钮背景色（录制中红色，空闲时 surfaceVariant） -->
+    <color name="record_btn_bg">#FF4444</color>
+    <color name="record_btn_bg_idle">#2A3038</color>
+
     <!-- 声区颜色（v6：与 Register 枚举 RGB 值一一对应，供 UI 层直接引用） -->
     <color name="register_chest">#FFE57373</color>
     <color name="register_weak_mix">#FFBA68C8</color>

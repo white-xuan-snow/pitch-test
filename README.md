@@ -296,6 +296,38 @@ TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
 **现象**：用户无法分辨当前演唱的声区（真声/混声/假声等）。
 **修复**：新增 RegisterClassifier 基于 MIDI + 谱平坦度 + 高频能量比分类 7 种声区。drawCurve 按 register.getColor() 着色（真声暖红、弱混紫、强混橙、假声蓝、头声青、哨声粉）。drawIntersectionLabel 在音名旁追加声区中文名（如 "D4 293Hz · 强混"），可在设置面板关闭。
 
+### Bug 32：黑键嵌入不符合真实钢琴视觉（v7.2 需求 1）
+**现象**：白键统一向上下延伸半格填补黑键空隙，没有"1格/1.5格两种类型"的真实钢琴布局；白键无拟物3D效果。
+**修复**（PianoRollView.java drawPianoKeys + ensureKeyGradients + 音高线循环）：
+1. 白键改为两种类型：下方有黑键(midi-1)→1.5格白键（向下延伸0.5格）；上方有黑键(midi+1)→向上延伸0.15格填补黑键下方间隙
+2. 白键渐变从2色改为3色（高光→本色→阴影），与黑键一致的拟物风格；延伸部分用衔接色填充（上方colorKeyWhiteHi、下方colorKeyWhiteShadow）保证无缝过渡
+3. 白键音名按1格中心对齐（1.5格白键不看延伸的0.5格）
+4. 黑键高亮时音高线左端=黑键右侧（labelWidth*0.6），因为黑键原本隐藏，高亮时线应从黑键右端开始
+5. 高亮（持续+播放跟踪）覆盖整个延伸区域
+
+### Bug 33：音高线与右侧音名文字重叠（v7.2 需求 2）
+**现象**：音高线右端画到屏幕右边缘 w，与右对齐的音名文字重叠。
+**修复**：音高线右端改为动态留白 `w - noteNameW - 6dp`，根据音名文字实际宽度让出空间。
+
+### Bug 34：滑动后点击定位轴跳转存在偏移（v7.2 需求 3）
+**现象**：滑动曲线后通过定位轴点击跳转，理应从滑动后定位轴与曲线交点处开始播放，但实际存在偏移。
+**根因**：点击跳转公式符号反了——`tapTimeMs = getViewPositionMs() + (lastPlayheadX - ex) / pxPerMs`，点击左侧（过去）时算出更晚的时间，方向反了。
+**修复**：改为 `tapTimeMs = getViewPositionMs() + (ex - lastPlayheadX) / pxPerMs`，点击右侧→未来时间(+)，点击左侧→过去时间(-)。
+
+### Bug 35：导入分析期间进度条不同步（v7.2 需求 4）
+**现象**：导入文件分析时，下方进度条不显示进度，右侧时间未显示音频总时长。
+**修复**（FileDecodeSource.java + MainActivity.java startFile）：
+1. FileDecodeSource 新增 `setOnDurationKnown(Consumer<Long>)` 回调，在 selectTrack 后从 MediaFormat.KEY_DURATION 获取总时长（微秒→毫秒）立即通知
+2. MainActivity.startFile 注册回调：`timelineBar.setDuration(ms)` + `setPosition(0)`，进度条右侧一开始就显示音频总时长
+3. pitchSink 回调中追加 `timelineBar.setPosition(ev.getTimeMs())`，事件时间戳=已分析音频时间，进度条随分析同步推进
+
+### Bug 36：交点标签位置错误 + 背景遮罩干扰（v7.2 需求 5）
+**现象**：定位轴与曲线交点的提示信息在定位轴左侧（会向左越过定位轴），且有半透明背景遮罩。
+**修复**（PianoRollView.java drawIntersectionLabel）：
+1. 标签放在定位轴右侧（`playheadX + pad`），左对齐（`setTextAlign(Paint.Align.LEFT)`）
+2. 左对齐保证信息变多也只向右扩展，不会向左越过定位轴
+3. 取消 `c.drawRoundRect(bg, ...)` 背景遮罩绘制
+
 ## 关键技术参数
 
 | 参数 | 值 | 说明 |
@@ -310,7 +342,8 @@ TimelineBar 上的按钮使用 **dp 单位**（非 raw px）：
 | 轮询间隔 | 8 ms | 仅用于自然结束检测，不再驱动曲线位置 |
 | 播放头位置 | 屏幕左侧 20% | 曲线从右侧滚入，录制模式事件精准出现在播放头 |
 | 钢琴音色 | SoundPool 真实采样 | 88 键 MP3（A0-C8），从 base.apk 提取，MAX_STREAMS=8 并发 |
-| 黑键宽度 | 标签宽 60% | 左对齐，高度 70% 居中跨行（白键全高全宽填补上下空隙） |
+| 黑键宽度 | 标签宽 60% | 左对齐，高度 70% 居中跨行；白键1格/1.5格两种类型（下方有黑键→1.5格），3色渐变拟物 |
+| 音高线右端 | 动态留白 | w - 音名文字宽 - 6dp，避免与右侧音名重叠 |
 | 滑动阻尼 | OverScroller 标准 | 系统物理摩擦系数，X/Y 两轴通用，1:1 跟手 |
 | fling 触发阈值 | 系统最小 fling 速度 | ViewConfiguration.getScaledMinimumFlingVelocity() |
 | 音高线刻度 | 对数（等半音间距） | 仅自然音 C/D/E/F/G/A/B 画线，升号隐藏；持续高亮时黑键线临时显示 |
@@ -467,8 +500,8 @@ v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅
 |------|------|------|
 | CREPE 推理频率 | ~46ms（累积 2 帧才推理） | ~11.6ms（hop=512 滑动窗口，每次都推理） |
 | 平滑链 | ConfidenceFilter(0.4)→MinDuration→Median(5)→Octave→OneEuro(1.0,0.05) | ConfidenceFilter(0.3)→MinDuration→OneEuro(0.5,0.02) |
-| 透明度映射 | alpha=min(1, prob/0.9)（对比度弱） | alpha=clamp((prob-0.3)/0.4)（低置信完全透明，高置信完全不透明） |
-| 声区颜色 | 7 种差异色硬切换 | 暖→冷渐变（红→浅红→橙黄→黄绿→青绿→蓝）+ 100ms 重叠混合过渡 |
+| 透明度映射 | alpha=min(1, prob/0.9)（对比度弱） | alpha=clamp((prob-0.3)/0.4)（低置信完全透明，高置信完全不透明）→ v7.3 改为 smoothstep 0.15–0.85 |
+| 声区颜色 | 7 种差异色硬切换 | 暖→冷渐变（红→浅红→橙黄→黄绿→青绿→蓝）+ 100ms 重叠混合过渡 → v7.3 改为 250ms + smoothstep |
 
 ### 1. CREPE 滑动窗口推理
 
@@ -489,6 +522,8 @@ v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅
 **问题**：v6 的 `alpha=min(1, prob/0.9)` 对比度不足，prob=0.3 时 alpha=0.33 仍可见。
 
 **方案**：新增 `ConfidenceAlpha.toAlpha(prob)` 工具类（core-dsp）：prob<0.3 完全透明（不显示），prob≥0.7 完全不透明，中间段线性渐变。低置信度噪声自然消失，高置信度曲线清晰锐利。
+
+> **v7.3 更新**：阈值改为 0.15–0.85，插值改为 smoothstep `t²·(3-2t)`，过渡范围更宽、边缘更柔和，整体对比度降低使曲线更平滑。详见 v7.3 章节。
 
 ### 4. 声区颜色暖→冷渐变
 
@@ -519,6 +554,8 @@ v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅
 - 超出 100ms 窗口：用纯声区色
 
 混合公式：`ratio = clamp((t - (T-50)) / 100, 0, 1)`，`color = mixColor(oldColor, newColor, ratio)`。
+
+> **v7.3 更新**：窗口从 100ms（±50ms）增至 250ms（±125ms），插值从线性改为 smoothstep `ratio²·(3-2·ratio)`，颜色过渡更缓慢柔和。详见 v7.3 章节。
 
 ### 新增工具类与测试
 
@@ -557,6 +594,148 @@ v7 针对 v6 CREPE 引擎的曲线质量问题做 5 项改进，目标是"流畅
 - `drawIntersectionLabel` 二分查找最近事件，仅扫描相邻候选
 - `drawPianoKeys` 缓存 5 个颜色为字段 + 2 个 LinearGradient（仅 keyHeight 变化时重建），用 `Matrix.setTranslate` 平移到各键位置
 - UI 线程节流：进度轮询 8ms→16ms（60Hz），`tvStatus.setText` 节流 50ms（`setHighlightMidi` 保持实时）
+
+## v7.2 UI / 交互增强
+
+7 项 UI 与交互改进，聚焦视觉清晰度、操作精度与可定制性。
+
+### 1. 交点标签半透明背景
+定位轴右侧的音高/音区提示标签，由原不透明背景改为半透明（alpha=140），不再完全遮挡下方曲线，提示与曲线细节并存。
+- 文件：`PianoRollView.labelBgPaint`
+
+### 2. 黑键嵌入修复
+白键向黑键方向延伸半格填补空隙，黑键渲染在白键图层之上原位置，呈现"黑键嵌在白键之间"的真实钢琴视觉效果。
+- 文件：`PianoRollView.drawPianoKeys`（白键延伸层 + 渐变层 + 黑键顶层）
+
+### 3. 播放/录制强制亮屏
+导入文件、麦克风录制、系统内录、定位后继续录制、定位播放期间，通过 `FLAG_KEEP_SCREEN_ON` 保持屏幕常亮；停止播放、销毁 Activity 时清除标志。
+- 文件：`MainActivity.setKeepScreenOn` + 6 个调用点
+
+### 4. 进度条滑动高亮竖条
+滑动曲线时，底部 `TimelineBar` 显示当前位置的青色竖条高亮（4dp 宽，8dp 半高圆角）；跳转/回退/松手回正时自动取消。
+- 接口：`PianoRollView.OnScrollListener`（onScrollActive / onScrollSettled）
+- 节流：渲染线程通过 `post()` 分发到 UI 线程，60Hz 节流避免 120fps 压垮主线程
+- 文件：`PianoRollView`（onScroll / doFrame / resetScrollX / animateScrollXToZero 触发）+ `MainActivity`（连接 listener）+ `TimelineBar.setHighlightMs`
+
+### 5. 波形图左端点对齐
+顶部波形概览条 x 起点 = `labelWidth`（钢琴键右侧），避免被左侧琴键栏覆盖。触摸反算时间也以 `labelWidth` 为起点。
+- 文件：`PianoRollView.drawWaveform` + `onTouchEvent`
+
+### 6. 波形图高亮矩形 + 拖动 seek
+播放模式下，波形图上绘制半透明青色矩形（alpha=60 填充 + 1dp 描边），标记当前曲线可视区间在整段音频中的位置。支持拖动高亮矩形实时 seek 曲线（拖到哪播到哪）。
+
+**交互逻辑**：
+- ACTION_DOWN（波形区 + 播放模式）：设置 `waveformDragging=true`，记录起点，`resetScrollX()` 让曲线回归播放头
+- ACTION_MOVE：按 X 比例反算时间，通过 `OnWaveformSeekListener.onWaveformSeek` 通知 Activity 执行轻量 seek（`playbackEngine.seekTo` + `setPlaybackPositionMs` + `timelineBar.setPosition`，不重启播放线程）
+- ACTION_UP：清除标志，区分纯点击（调用 `tapListener.onTap` 定位播放）与拖动（已在 MOVE 中实时 seek，无需再次跳转）
+- `GestureDetector.onScroll` 早返回：`if (waveformDragging) return false;` 防止波形拖动误触曲线拖动
+
+**矩形位置计算**：
+- `visibleTimeSpanMs = drawW / pxPerMs`（曲线区可视时间宽度）
+- `viewLeftMs = getViewPositionMs() - (playheadX - labelWidth) / pxPerMs`（可视区间左端时间）
+- 钳制到 `[0, durationMs - visibleTimeSpanMs]`，避免矩形越界
+- 矩形宽度 = `drawW * (visibleTimeSpanMs / durationMs)`
+
+- 文件：`PianoRollView`（OnWaveformSeekListener 接口 + drawWaveform 高亮矩形 + onTouchEvent 拖动逻辑）+ `MainActivity`（连接 listener）
+
+### 7. 新增可调显示参数
+设置面板"显示"分组新增 3 个 SeekBar：
+
+| 参数 | 范围 | 默认 | 步进 | 说明 |
+|------|------|------|------|------|
+| 波形高度 | 0.08~0.30 | 0.15 | 0.01 | 波形图占屏幕高度比例 |
+| 播放头位置 | 0.10~0.40 | 0.20 | 0.01 | 播放头在曲线区的水平位置比例 |
+| 曲线笔触 | 1.0~8.0 px | 3.0 | 0.5 | 音高曲线笔触宽度 |
+
+默认值与 v7.1 硬编码一致，升级后视觉无变化。变更通过 `AppSettings.Listener.onDisplayChanged` 即时生效。
+- 文件：`AppSettings`（3 个 key + getter/setter）+ `PianoRollView`（3 个 setter + renderFrame 使用）+ `SettingsSheet`（3 个 SeekBar）+ `MainActivity.applySettingsToPianoRoll`
+
+### v7.2 涉及文件汇总
+| 文件 | 改动 |
+|------|------|
+| `app/.../MainActivity.java` | setKeepScreenOn + setOnScrollListener + setOnWaveformSeekListener + applySettingsToPianoRoll |
+| `app/.../ui/PianoRollView.java` | 4 个接口/字段 + drawWaveform 高亮矩形 + onTouchEvent 波形拖动 + renderFrame 参数化 + 3 个 setter |
+| `app/.../ui/TimelineBar.java` | setHighlightMs + 高亮竖条绘制 |
+| `app/.../ui/SettingsSheet.java` | 3 个新 SeekBar 控件 |
+| `app/.../settings/AppSettings.java` | 3 个 key + 默认值 + getter/setter |
+
+## v7.3 钢琴键布局重做 + Material 控制条 + 曲线平滑
+
+5 项修复，聚焦钢琴键视觉真实性、控制条现代化、曲线与颜色过渡平滑度、点击跳转精度。
+
+### 1. 钢琴键 2:1 布局 + 非均匀音高映射
+
+旧布局白键/黑键等高（均为 1 格），不符合真实钢琴视觉。v7.3 改为 **2:1 非均匀布局**：
+- **白键高度 = 2u**（u = baseKeyHeight），**黑键高度 = 1u**，黑键垂直居中于两白键交界处
+- **黑键宽度 = 白键宽度 × 0.5**，左对齐（bkX=0），渲染在白键图层之上
+- **非均匀 MIDI→Y 映射**：白键顺序排列（每个占 2u），黑键居中于两白键交界（占 1u）；E-F、B-C 间距是其他半音的 2 倍（无黑键间隔）
+- 正向映射 `midiToYOffset(midi, wkiRef, unit)` + 浮点版 `midiToYOffsetFloat`，反向映射 `yToMidiFloat(y, wkiRef, unit)`（用于触摸反算）
+- `wkiRef` = 顶部参考白键索引：midiHi 为白键时 = `whiteKeyIndex(midiHi)`，为黑键时 = `whiteKeyIndex(midiHi+1)`
+- 白键公式：`y = (wkiRef - wki) * 2u + u`（2u span 中心）；黑键公式：`y = (wkiRef - wki) * 2u`（白键交界处）
+
+适配点：render/fling 的 totalH 计算、音高线循环 Y、drawCurve Y、drawIntersectionLabel Y、drawPianoKeys 完全重写、ensureKeyGradients 渐变高度、琴键/曲线点击反算。
+
+- 文件：`PianoRollView.java`（新增 `WHITE_PC`/`whiteKeyIndex`/`computeWkiRef`/`midiToYOffset`/`midiToYOffsetFloat`/`yToMidiFloat` + 6 处调用点适配）
+
+### 2. TimelineBar Material Design 重建
+
+旧 TimelineBar 继承 View 纯 Canvas 自绘，按钮和进度条混在一起难以维护。v7.3 改为 **Material 组件组合**：
+- `TimelineBar extends LinearLayout`，加载 `layout/timeline_bar.xml`
+- 布局：`MaterialButton(btnRecord, IconButton.Filled)` + `MaterialButton(btnPlay, IconButton.Filled)` + `ProgressTrackView(weight=1)` + `TextView(tvTime)`
+- `updateButtonState()` 根据 playing/recording 状态切换图标（ic_play/ic_pause/ic_record/ic_stop）和背景色
+- 录制中：红色背景（`#FF4444`）+ ic_stop；空闲：`#2A3038` 背景 + ic_record
+- **API 完全兼容**：setListener/setDuration/setPosition/setPlaying/setRecordMode/setRecording/setRecordEnabled/setHighlightMs 签名不变
+
+新增 `ProgressTrackView`：从 TimelineBar 拆分出的进度轨道自定义 View，负责 track + progress fill + handle + 高亮竖条绘制 + 拖动 seek。
+- 文件：`TimelineBar.java`（重写）+ `ProgressTrackView.java`（新建）+ `layout/timeline_bar.xml`（新建）+ `drawable/ic_play|ic_pause|ic_record|ic_stop.xml`（新建）+ `colors.xml`/`strings.xml`（新增条目）
+
+### 3. 置信度曲线平滑（smoothstep 软插值）
+
+旧 `ConfidenceAlpha` 线性映射 0.3–0.7，对比度过高，曲线透明度变化生硬。v7.3 改为 **smoothstep 软插值**：
+- 阈值：`LOW_THRESHOLD 0.3 → 0.15`，`HIGH_THRESHOLD 0.7 → 0.85`（过渡范围 0.4 → 0.70，更宽）
+- 公式：`t = (prob - 0.15) / 0.70`，`alpha = t² · (3 - 2t)`（smoothstep S 曲线）
+- 效果：低置信度区间缓慢渐入、高置信度区间缓慢饱和，中段（t=0.5）仍为 0.5，整体对比度降低，曲线更平滑
+- 测试：`ConfidenceAlphaTest` 8 个用例全部更新匹配新公式，全部通过
+- 文件：`ConfidenceAlpha.java` + `ConfidenceAlphaTest.java`
+
+### 4. 声区过渡更平滑（250ms 窗口 + smoothstep）
+
+旧 `computeEventColor` 100ms 重叠窗口（切换点 ±50ms）+ 线性插值，声区切换处颜色过渡仍可见边界。v7.3 改为 **250ms 窗口 + smoothstep**：
+- 窗口：`±50ms → ±125ms`（总过渡 100ms → 250ms）
+- 插值：线性 ratio → `smoothRatio = ratio² · (3 - 2·ratio)`
+- 效果：切换点附近颜色变化更缓慢、更柔和，边缘无明显边界
+- 文件：`PianoRollView.computeEventColor`
+
+### 5. 滑动后点击跳转不准修复
+
+**现象**：滑动曲线后通过定位轴点击跳转，曲线会先跳动到附近位置再向左滚动归位。
+
+**根因**：冻结期内 `getViewPositionMs()` 用 `frozenRefMs - scrolled` 计算 tapTimeMs（正确），但跳转后视图仍冻结，渲染在旧位置（"附近"），1s 后解冻 `scrollX→0` 才 snap 到正确位置。
+
+**修复**：`onTap` 回调后立即重置冻结状态：
+```java
+freezeActive = false;
+freezeEndTimeMs = 0;
+scrollX = 0f;
+wasFrozen = false;
+if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+cancelScrollAnimator();
+```
+使下一帧渲染在新位置，无需等待 1s 解冻。
+- 文件：`PianoRollView.java`（点击分支 onTap 后重置冻结 + doFrame 解冻块清理调试日志）
+
+### v7.3 涉及文件汇总
+| 文件 | 改动 |
+|------|------|
+| `app/.../ui/PianoRollView.java` | 2:1 布局 + 非均匀映射 + 冻结重置 + computeEventColor 250ms smoothstep |
+| `app/.../ui/TimelineBar.java` | Material 组件重建（extends LinearLayout） |
+| `app/.../ui/ProgressTrackView.java` | 新建：进度轨道自定义 View |
+| `app/res/layout/timeline_bar.xml` | 新建：TimelineBar 布局 |
+| `app/res/drawable/ic_*.xml` | 新建：4 个 Material 矢量图标 |
+| `app/res/values/colors.xml` | 新增 record_btn_bg / record_btn_bg_idle |
+| `app/res/values/strings.xml` | 新增 btn_record / btn_play |
+| `core-dsp/.../register/ConfidenceAlpha.java` | smoothstep 软插值（0.15–0.85） |
+| `core-dsp/.../register/ConfidenceAlphaTest.java` | 8 个测试用例更新 |
 
 ## 构建
 

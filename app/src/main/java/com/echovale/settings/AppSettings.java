@@ -31,6 +31,10 @@ public class AppSettings {
     public static final String KEY_FREEZE_DELAY_MS = "freeze_delay_ms";  // 拖动冻结延迟（0~3000ms）
     public static final String KEY_CREPE_CONFIDENCE_THRESHOLD = "crepe_confidence_threshold";  // CREPE 置信度门限（0.3~0.7）
     public static final String KEY_REGISTER_DISPLAY_ENABLED = "register_display_enabled";      // 声区显示开关
+    // v7.2 需求 7：可调显示参数
+    public static final String KEY_WAVEFORM_HEIGHT_RATIO = "waveform_height_ratio";            // 波形图高度占屏幕高度比例（0.08~0.30）
+    public static final String KEY_PLAYHEAD_POSITION_RATIO = "playhead_position_ratio";        // 播放头水平位置比例（0.10~0.40）
+    public static final String KEY_CURVE_STROKE_WIDTH = "curve_stroke_width";                  // 音高曲线笔触宽度（1~8 px）
 
     // ---- 默认值 ----
     public static final int DEFAULT_MIDI_LO = 45;      // A2
@@ -48,6 +52,10 @@ public class AppSettings {
     public static final long DEFAULT_FREEZE_DELAY_MS = 1000L;
     public static final float DEFAULT_CREPE_CONFIDENCE_THRESHOLD = 0.3f;   // v7：放宽 0.4→0.3，减少异常音高过滤
     public static final boolean DEFAULT_REGISTER_DISPLAY_ENABLED = true;   // v6 Task 13：声区显示默认开启
+    // v7.2 需求 7：默认值与原硬编码一致，保证升级后视觉无变化
+    public static final float DEFAULT_WAVEFORM_HEIGHT_RATIO = 0.15f;       // 原 renderFrame 中 h * 0.15f
+    public static final float DEFAULT_PLAYHEAD_POSITION_RATIO = 0.20f;     // 原 renderFrame 中 * 0.2f
+    public static final float DEFAULT_CURVE_STROKE_WIDTH = 3.0f;           // 原 curvePaint.setStrokeWidth(3f)
 
     public AppSettings(Context context) {
         prefs = context.getApplicationContext()
@@ -173,6 +181,35 @@ public class AppSettings {
     }
     public void setRegisterDisplayEnabled(boolean v) {
         prefs.edit().putBoolean(KEY_REGISTER_DISPLAY_ENABLED, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+
+    // ---- v7.2 需求 7：显示参数（波形高度 / 播放头位置 / 曲线笔触） ----
+
+    /** 波形图高度占屏幕高度比例（0.08~0.30），影响波形概览条厚度。 */
+    public float getWaveformHeightRatio() {
+        return prefs.getFloat(KEY_WAVEFORM_HEIGHT_RATIO, DEFAULT_WAVEFORM_HEIGHT_RATIO);
+    }
+    public void setWaveformHeightRatio(float v) {
+        prefs.edit().putFloat(KEY_WAVEFORM_HEIGHT_RATIO, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+
+    /** 播放头水平位置比例（0.10~0.40），控制曲线区中播放头 x 坐标（小=靠左，大=靠右）。 */
+    public float getPlayheadPositionRatio() {
+        return prefs.getFloat(KEY_PLAYHEAD_POSITION_RATIO, DEFAULT_PLAYHEAD_POSITION_RATIO);
+    }
+    public void setPlayheadPositionRatio(float v) {
+        prefs.edit().putFloat(KEY_PLAYHEAD_POSITION_RATIO, v).apply();
+        if (listener != null) listener.onDisplayChanged();
+    }
+
+    /** 音高曲线笔触宽度（1~8 px），影响曲线粗细。 */
+    public float getCurveStrokeWidth() {
+        return prefs.getFloat(KEY_CURVE_STROKE_WIDTH, DEFAULT_CURVE_STROKE_WIDTH);
+    }
+    public void setCurveStrokeWidth(float v) {
+        prefs.edit().putFloat(KEY_CURVE_STROKE_WIDTH, v).apply();
         if (listener != null) listener.onDisplayChanged();
     }
 

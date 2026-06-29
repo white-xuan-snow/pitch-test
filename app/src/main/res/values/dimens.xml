@@ -3,7 +3,7 @@
     <!-- 钢琴卷帘尺寸参数（可调） -->
     <dimen name="roll_time_px_per_sec">100px</dimen>
     <dimen name="roll_key_height">28dp</dimen>
-    <dimen name="roll_label_width">56dp</dimen>
+    <dimen name="roll_label_width">64dp</dimen>
     <dimen name="roll_playhead_inset">64dp</dimen>
     <dimen name="roll_bar_corner">4dp</dimen>
     <dimen name="text_caption">12sp</dimen>

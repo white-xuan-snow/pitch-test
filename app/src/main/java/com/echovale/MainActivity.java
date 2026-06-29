@@ -128,6 +128,15 @@ public class  MainActivity extends AppCompatActivity {
             }
         });
 
+        // v7.2 需求 6：波形图拖动高亮矩形 → 实时 seek（轻量：只更新位置，不重启播放线程）
+        pianoRoll.setOnWaveformSeekListener(timeMs -> {
+            if (playbackEngine != null) {
+                playbackEngine.seekTo(timeMs);
+            }
+            pianoRoll.setPlaybackPositionMs(timeMs);
+            timelineBar.setPosition(timeMs);
+        });
+
         Button btnFile = findViewById(R.id.btnFile);
         Button btnMic = findViewById(R.id.btnMic);
         Button btnSys = findViewById(R.id.btnSys);
@@ -295,6 +304,11 @@ public class  MainActivity extends AppCompatActivity {
 
         final FileDecodeSource rawSrc = new FileDecodeSource(this, uri);
         rawSrc.setOnComplete(() -> runOnUiThread(this::onFileDecodeComplete));
+        // v7.2 需求 4：音频总时长已知 → 立即设置进度条总时长，分析期间进度条右侧显示音频时长
+        rawSrc.setOnDurationKnown(ms -> runOnUiThread(() -> {
+            timelineBar.setDuration(ms);
+            timelineBar.setPosition(0);
+        }));
 
         // 解码远超实时，用样本计数生成 0 起始时间戳
         // v7 修复：步长必须与 PitchPipeline dispatcher 的 hop 一致（512），
@@ -340,6 +354,8 @@ public class  MainActivity extends AppCompatActivity {
                     runOnUiThread(() -> {
                         pianoRoll.onPitchEvent(ev);
                         tvStatus.setText(ev.toString());
+                        // v7.2 需求 4：分析期间进度条同步推进（事件时间戳 = 已分析音频时间）
+                        timelineBar.setPosition(ev.getTimeMs());
                     });
                 },
                 audioClock,
@@ -629,6 +645,10 @@ public class  MainActivity extends AppCompatActivity {
         pianoRoll.setScale(settings.getScale());
         pianoRoll.setFreezeDelayMs(settings.getFreezeDelayMs());
         pianoRoll.setRegisterDisplayEnabled(settings.getRegisterDisplayEnabled());
+        // v7.2 需求 7：应用可调显示参数
+        pianoRoll.setWaveformHeightRatio(settings.getWaveformHeightRatio());
+        pianoRoll.setPlayheadPositionRatio(settings.getPlayheadPositionRatio());
+        pianoRoll.setCurveStrokeWidth(settings.getCurveStrokeWidth());
     }
 
     /** v7.2 需求 3：录制/播放时保持屏幕常亮，停止后恢复系统默认息屏策略。 */

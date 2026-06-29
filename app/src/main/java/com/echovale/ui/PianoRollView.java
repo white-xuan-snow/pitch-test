@@ -87,6 +87,22 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     /** v7.2 需求 4：onScrollActive 60Hz 节流时间戳（避免 120fps 渲染压垮主线程） */
     private long lastScrollNotifyMs = 0;
 
+    /** v7.2 需求 6：波形图滑动 seek 回调（拖动高亮矩形实时定位曲线）。 */
+    public interface OnWaveformSeekListener {
+        void onWaveformSeek(long timeMs);
+    }
+    private OnWaveformSeekListener waveformSeekListener;
+    public void setOnWaveformSeekListener(OnWaveformSeekListener listener) {
+        this.waveformSeekListener = listener;
+    }
+    /** v7.2 需求 6：波形图拖动状态（仅在播放模式生效，录制模式禁用） */
+    private boolean waveformDragging = false;
+    private float waveformDragStartX = 0f;
+    private long waveformDragStartMs = 0;
+    /** v7.2 需求 6：高亮矩形画笔（半透明填充 + 描边） */
+    private final Paint waveformHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint waveformHighlightStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
     // ---- 音域（可配） ----
     private volatile int midiLo = 45;    // A2 默认
     private volatile int midiHi = 84;    // C6 默认
@@ -145,6 +161,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private final Matrix shaderMatrix = new Matrix();
     private int colorKeyWhiteHi;
     private int colorKeyWhite;
+    private int colorKeyWhiteShadow;  // v7.2 需求 1：白键底部阴影色（3 色渐变第 3 色）
     private int colorKeyBlackHi;
     private int colorKeyBlack;
     private int colorKeyBlackShadow;
@@ -195,6 +212,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private long waveformDurationMs = 0; // 波形对应音频总时长
     private float waveformHeight = 0;    // 渲染时计算的波形区高度
 
+    // ---- v7.2 需求 7：可调显示参数（由 AppSettings 注入，默认值与原硬编码一致） ----
+    private volatile float waveformHeightRatio = 0.15f;     // 波形图高度占屏幕高度比例
+    private volatile float playheadPositionRatio = 0.20f;   // 播放头水平位置比例
+
     // ---- 渲染参数缓存（供 onTouchEvent 点击反算用） ----
     private float lastPlayheadX = 0;
     private float lastYOffset = 0;
@@ -226,6 +247,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         // v7 缓存琴键颜色（避免每帧 40+ 次 getColor 资源查找）
         colorKeyWhiteHi = context.getColor(R.color.key_white_highlight);
         colorKeyWhite = context.getColor(R.color.key_white);
+        colorKeyWhiteShadow = context.getColor(R.color.key_white_shadow);
         colorKeyBlackHi = context.getColor(R.color.key_black_highlight);
         colorKeyBlack = context.getColor(R.color.key_black);
         colorKeyBlackShadow = context.getColor(R.color.key_black_shadow);
@@ -282,6 +304,14 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         // 波形画笔
         waveformBarPaint.setStyle(Paint.Style.FILL);
         waveformPlayheadPaint.setStyle(Paint.Style.FILL);
+        // v7.2 需求 6：波形高亮矩形画笔（半透明青色填充 + 1dp 描边）
+        waveformHighlightPaint.setColor(colorAccentCyan);
+        waveformHighlightPaint.setAlpha(60);
+        waveformHighlightPaint.setStyle(Paint.Style.FILL);
+        waveformHighlightStrokePaint.setColor(colorAccentCyan);
+        waveformHighlightStrokePaint.setStyle(Paint.Style.STROKE);
+        waveformHighlightStrokePaint.setStrokeWidth(
+                1f * context.getResources().getDisplayMetrics().density);
 
         // 3D 写实琴键画笔
         keyWhiteTopPaint.setColor(context.getColor(R.color.key_white_highlight));
@@ -335,6 +365,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                     @Override
                     public boolean onScroll(MotionEvent e1, MotionEvent e2,
                             float distanceX, float distanceY) {
+                        // v7.2 需求 6：波形区拖动由 onTouchEvent 单独处理，跳过曲线拖动逻辑
+                        if (waveformDragging) return false;
                         cancelScrollAnimator();
                         if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
                         // 首次拖动：激活冻结（停止播放驱动叠加）
@@ -488,6 +520,22 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         this.pxPerSec = pxPerSec;
     }
 
+    /** v7.2 需求 7：设置波形图高度比例（0.08~0.30），占屏幕高度的比例。 */
+    public void setWaveformHeightRatio(float ratio) {
+        this.waveformHeightRatio = Math.max(0.08f, Math.min(0.30f, ratio));
+    }
+
+    /** v7.2 需求 7：设置播放头水平位置比例（0.10~0.40），控制曲线区中播放头 x 坐标。 */
+    public void setPlayheadPositionRatio(float ratio) {
+        this.playheadPositionRatio = Math.max(0.10f, Math.min(0.40f, ratio));
+    }
+
+    /** v7.2 需求 7：设置音高曲线笔触宽度（1~8 px），即时更新 curvePaint。 */
+    public void setCurveStrokeWidth(float width) {
+        float w = Math.max(1f, Math.min(8f, width));
+        curvePaint.setStrokeWidth(w);
+    }
+
     /** 设置音频总时长（ms），用于播放模式拖动边界钳制。 */
     public void setDurationMs(long ms) {
         this.durationMs = ms;
@@ -546,7 +594,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         float s = scale;
         int numKeys = midiHi - midiLo + 1;
         float keyHeight = baseKeyHeight * s;
-        float totalH = numKeys * keyHeight;
+        // 2:1 非均匀布局总高 = 白键数 * 2u
+        int wkiRefFling = computeWkiRef(midiHi);
+        int wkiLoFling = whiteKeyIndex(midiLo);
+        float totalH = (wkiRefFling - wkiLoFling + 1) * 2f * keyHeight;
 
         int sx = Math.round(scrollX);
         int sy = Math.round(scrollY);
@@ -858,7 +909,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private void renderFrame(Canvas c) {
         int w = c.getWidth();
         int h = c.getHeight();
-        float waveformHeight = h * 0.15f;
+        // v7.2 需求 7：波形高度比例可调（原硬编码 0.15f）
+        float waveformHeight = h * waveformHeightRatio;
         this.waveformHeight = waveformHeight;  // 缓存供 onTouchEvent 使用
         float s = scale;
         int lo = midiLo;
@@ -871,7 +923,10 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
 
         // 2. 音域计算（含纵向拖动偏移）
         float keyHeight = baseKeyHeight * s;
-        float totalH = numKeys * keyHeight;
+        // 2:1 非均匀布局：白键 2u，黑键 1u（u=keyHeight），总高 = 白键数 * 2u
+        int wkiRef = computeWkiRef(hi);
+        int wkiLo = whiteKeyIndex(lo);
+        float totalH = (wkiRef - wkiLo + 1) * 2f * keyHeight;
         // 纵向拖动：scrollY 正值向下拖 → 显示更高音
         float yOffset = (h - waveformHeight - totalH) / 2f - scrollY + waveformHeight;
         // 钳制纵向边界
@@ -896,7 +951,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             boolean isSustained = (midi == sustainedHighlightMidi);
             // 隐藏升号：除非当前为持续高亮键（黑键被按下时临时显示其音高线）
             if (isBlack && !isSustained) continue;
-            float y = yOffset + i * keyHeight + keyHeight / 2f;  // 行中心
+            float y = yOffset + midiToYOffset(midi, wkiRef, keyHeight);  // 2:1 非均匀布局 Y 中心
             if (y < 0 || y > h) continue;
             // 持续高亮：琥珀色加粗线；普通：默认细灰线
             if (isSustained) {
@@ -908,12 +963,18 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 gridPaint.setStrokeWidth(origGridWidth);
                 gridPaint.setAlpha(255);
             }
-            c.drawLine(labelWidth, y, w, y, gridPaint);
+            // 黑键高亮时音高线左端 = 黑键右侧（labelWidth*0.5，黑键宽度=白键1/2）
+            float lineLeft = (isBlack && isSustained) ? labelWidth * 0.5f : labelWidth;
+            // v7.2 需求 2：右端动态留白，避免音高线与右侧音名文字重叠
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            labelTextPaint.setTextSize(textSize * 0.8f);
+            float noteNameW = labelTextPaint.measureText(noteName);
+            float lineRight = w - noteNameW - 6f * density;
+            if (lineRight < lineLeft) lineRight = lineLeft;  // 防止负宽度
+            c.drawLine(lineLeft, y, lineRight, y, gridPaint);
             gridPaint.setAlpha(255);  // 恢复 alpha
             // 右侧小字体国际谱音高（如 C4）
-            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
             labelTextPaint.setTextAlign(Paint.Align.RIGHT);
-            labelTextPaint.setTextSize(textSize * 0.8f);
             // 持续高亮：琥珀色音名
             int origTextColor = labelTextPaint.getColor();
             if (isSustained) {
@@ -929,8 +990,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         gridPaint.setStrokeWidth(origGridWidth);
         gridPaint.setAlpha(255);
 
-        // 4. 游标位置（左侧 ~20%，给未来曲线留出右侧滚动空间）
-        float playheadX = labelWidth + (w - labelWidth) * 0.2f;
+        // 4. 游标位置（v7.2 需求 7：位置比例可调，默认左侧 ~20%，给未来曲线留出右侧滚动空间）
+        float playheadX = labelWidth + (w - labelWidth) * playheadPositionRatio;
 
         // 5. 视图参考时间：统一用 getViewPositionMs()，自动适配录制/播放/暂停/拖动
         //    - 录制模式：参考 = 最后事件时间 - 拖动偏移，新事件精准出现在定位轴
@@ -969,7 +1030,8 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         drawIntersectionLabel(c, playheadX, yOffset, keyHeight, hi, snapshot, viewLatestMs);
 
         // 10. 顶部音频波形图（固定上侧，在定位轴之上、钢琴键之下）
-        drawWaveform(c, w, waveformHeight);
+        // v7.2 需求 6：传入 playheadX、pxPerMs 用于绘制高亮矩形
+        drawWaveform(c, w, waveformHeight, playheadX, pxPerMs);
 
         // 11. 钢琴键（最顶层，在音高曲线和音频波形之上；左侧键栏全高覆盖波形左侧）
         c.drawRect(0, 0, labelWidth, h, bgPaint);  // 键栏背景（覆盖波形左侧）
@@ -992,76 +1054,73 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private void drawPianoKeys(Canvas c, int h, int hi, int numKeys,
             float keyHeight, float yOffset, float density) {
         float corner = 2f * density;
-        // 确保 LinearGradient 缓存与当前 keyHeight 一致（scale 变化时重建）
+        int wkiRef = computeWkiRef(hi);
         ensureKeyGradients(keyHeight);
 
-        // 先画所有白键（v7.2 需求 2：向上下延伸半格填补黑键空隙，黑键再渲染在白键之上）
+        // 1. 画所有白键（高度 2u，全宽 labelWidth，3 色渐变拟物风格）
         keyWhitePaint.setShader(whiteKeyGradient);
         for (int i = 0; i < numKeys; i++) {
-            int midi = hi - i; // 高音在顶部
-            float y = yOffset + i * keyHeight;
-            if (y + keyHeight < 0 || y > h) continue; // 裁剪不可见行
-            if (isBlackKey(midi)) continue; // 黑键稍后画
-            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
-            float textY = y + keyHeight / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
-            // v7.2 需求 2：白键延伸半格纯色填充层（钳制到波形区下方和屏幕底部）
-            float extTop = Math.max(y - keyHeight / 2f, waveformHeight);
-            float extBot = Math.min(y + keyHeight + keyHeight / 2f, h);
-            if (extBot > extTop) {
-                keyWhitePaint.setShader(null);
-                keyWhitePaint.setColor(colorKeyWhite);
-                c.drawRect(0, extTop, labelWidth, extBot, keyWhitePaint);
-                keyWhitePaint.setShader(whiteKeyGradient);  // 恢复渐变供下方使用
-            }
-            // 白键渐变层：原位置，平移缓存的渐变到当前 y（3D 效果）
-            shaderMatrix.setTranslate(0, y);
+            int midi = hi - i;
+            if (isBlackKey(midi)) continue;
+            float yCenter = yOffset + midiToYOffset(midi, wkiRef, keyHeight);
+            float keyTop = yCenter - keyHeight;   // 白键高度 = 2u，中心上下各 1u
+            float keyBot = yCenter + keyHeight;
+            if (keyBot < 0 || keyTop > h) continue;
+
+            // 3D 渐变：平移缓存渐变到当前 keyTop
+            shaderMatrix.setTranslate(0, keyTop);
             whiteKeyGradient.setLocalMatrix(shaderMatrix);
-            c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyWhitePaint);
-            c.drawRect(0, y + keyHeight - 2f, labelWidth, y + keyHeight, keyWhiteBotPaint);
+            c.drawRoundRect(new RectF(0, keyTop, labelWidth, keyBot), corner, corner, keyWhitePaint);
+            c.drawRect(0, keyBot - 2f, labelWidth, keyBot, keyWhiteBotPaint);
+
+            // 音名：按白键中心对齐
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            float textY = yCenter - (labelPaint.ascent() + labelPaint.descent()) / 2f;
             labelPaint.setTextAlign(Paint.Align.RIGHT);
             labelPaint.setColor(colorKeyBlackShadow);
             c.drawText(noteName, labelWidth - 8f, textY, labelPaint);
-            labelPaint.setColor(colorTextSecondary); // 恢复原色
-            // 持续高亮（琥珀色，手动按键）：描边 + 半透明填充
+            labelPaint.setColor(colorTextSecondary);
+
+            // 持续高亮（琥珀色，手动按键）
             if (midi == sustainedHighlightMidi) {
                 keyHighlightPaint.setColor(colorAccentAmber);
                 keyHighlightPaint.setAlpha(70);
-                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightPaint);
+                c.drawRoundRect(new RectF(0, keyTop, labelWidth, keyBot), corner, corner, keyHighlightPaint);
                 keyHighlightPaint.setAlpha(255);
                 keyHighlightStrokePaint.setColor(colorAccentAmber);
                 keyHighlightStrokePaint.setStrokeWidth(2f);
-                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
+                c.drawRoundRect(new RectF(0, keyTop, labelWidth, keyBot), corner, corner, keyHighlightStrokePaint);
                 keyHighlightStrokePaint.setColor(colorAccentCyan);
-                keyHighlightStrokePaint.setStrokeWidth(1.5f); // 恢复
+                keyHighlightStrokePaint.setStrokeWidth(1.5f);
             }
-            // 播放跟踪高亮（青色）：仅描边
+            // 播放跟踪高亮（青色描边）
             if (midi == highlightMidi && midi != sustainedHighlightMidi) {
                 keyHighlightStrokePaint.setAlpha(60);
-                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
+                c.drawRoundRect(new RectF(0, keyTop, labelWidth, keyBot), corner, corner, keyHighlightStrokePaint);
                 keyHighlightStrokePaint.setAlpha(255);
-                c.drawRoundRect(new RectF(0, y, labelWidth, y + keyHeight), corner, corner, keyHighlightStrokePaint);
+                c.drawRoundRect(new RectF(0, keyTop, labelWidth, keyBot), corner, corner, keyHighlightStrokePaint);
             }
-            c.drawRect(0, y, labelWidth, y + keyHeight, keyBorderPaint);
+            c.drawRect(0, keyTop, labelWidth, keyBot, keyBorderPaint);
         }
         keyWhitePaint.setShader(null);
 
-        // 再画所有黑键（嵌进两个白键之间，高度 70% 居中跨行）
+        // 2. 画所有黑键（高度 1.3u，宽度 labelWidth*0.62，左对齐，嵌于两白键交界）
         keyBlackPaint.setShader(blackKeyGradient);
         for (int i = 0; i < numKeys; i++) {
             int midi = hi - i;
-            float y = yOffset + i * keyHeight;
-            if (y + keyHeight < 0 || y > h) continue;
             if (!isBlackKey(midi)) continue;
-            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
-            // 黑键高度 70%，垂直居中（上下各留 15% 白键填充）
-            float bkH = keyHeight * 0.7f;
-            float bkY = y + (keyHeight - bkH) / 2f;
-            float bkW = labelWidth * 0.6f;
+            float yCenter = yOffset + midiToYOffset(midi, wkiRef, keyHeight);
+            float bkH = keyHeight * 1.3f;    // 黑键高度 = 1.3u（略长于 1u，接近真实钢琴视觉）
+            float bkY = yCenter - bkH / 2f;  // 垂直居中于白键交界
+            float bkW = labelWidth * 0.62f;  // 黑键宽度 = 白键 0.62，左对齐
             float bkX = 0f;
-            float textY = bkY + bkH / 2f - (labelPaint.ascent() + labelPaint.descent()) / 2f;
+            if (bkY + bkH < 0 || bkY > h) continue;
+
+            String noteName = NOTE_NAMES[midi % 12] + (midi / 12 - 1);
+            float textY = yCenter - (labelPaint.ascent() + labelPaint.descent()) / 2f;
             // 投影
             c.drawRect(bkX, bkY + bkH - 1f, bkX + bkW, bkY + bkH + 2f, keyShadowPaint);
-            // 3D 渐变：平移缓存的渐变到当前 bkY
+            // 3D 渐变
             shaderMatrix.setTranslate(0, bkY);
             blackKeyGradient.setLocalMatrix(shaderMatrix);
             c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyBlackPaint);
@@ -1077,7 +1136,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 keyHighlightStrokePaint.setStrokeWidth(2f);
                 c.drawRoundRect(new RectF(bkX, bkY, bkX + bkW, bkY + bkH), corner, corner, keyHighlightStrokePaint);
                 keyHighlightStrokePaint.setColor(colorAccentCyan);
-                keyHighlightStrokePaint.setStrokeWidth(1.5f); // 恢复
+                keyHighlightStrokePaint.setStrokeWidth(1.5f);
             }
             // 播放跟踪高亮（青色）
             if (midi == highlightMidi && midi != sustainedHighlightMidi) {
@@ -1097,12 +1156,11 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
      */
     private void ensureKeyGradients(float keyHeight) {
         if (whiteKeyGradient != null && cachedGradientKeyHeight == keyHeight) return;
-        // 白键渐变：顶部高光 → 底部本色，跨度 = keyHeight
-        whiteKeyGradient = new LinearGradient(0, 0, 0, keyHeight,
-                colorKeyWhiteHi, colorKeyWhite, Shader.TileMode.CLAMP);
-        // 黑键渐变：3 色渐变（高光→本色→阴影），跨度 = keyHeight * 0.7
-        float bkH = keyHeight * 0.7f;
-        blackKeyGradient = new LinearGradient(0, 0, 0, bkH,
+        // 2:1 布局：白键 3 色渐变跨度 = 2u（白键高度），黑键跨度 = 1.3u（黑键视觉高度）
+        whiteKeyGradient = new LinearGradient(0, 0, 0, 2f * keyHeight,
+                new int[]{colorKeyWhiteHi, colorKeyWhite, colorKeyWhiteShadow},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
+        blackKeyGradient = new LinearGradient(0, 0, 0, 1.3f * keyHeight,
                 new int[]{colorKeyBlackHi, colorKeyBlack, colorKeyBlackShadow},
                 new float[]{0f, 0.3f, 1f}, Shader.TileMode.CLAMP);
         cachedGradientKeyHeight = keyHeight;
@@ -1121,6 +1179,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             float keyHeight, int hi, float pxPerMs, long viewLatestMs, int screenW,
             List<PitchEvent> snapshot, int startIdx, int endIdx) {
         if (startIdx >= endIdx) return;
+        int wkiRefCurve = computeWkiRef(hi);  // 2:1 非均匀映射参考白键索引
 
         // 可视边界：左侧不超过琴键标签，右侧延伸到屏幕宽度（允许未来曲线滚入）
         float xMin = labelWidth - 50;
@@ -1162,11 +1221,9 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 continue;
             }
 
-            // Y 位置：精确到 cents（midi + cents/100）
+            // Y 位置：精确到 cents（midi + cents/100），2:1 非均匀映射
             float midiFloat = ev.getMidi() + (float) ev.getCents() / 100f;
-            int rowIdx = hi - (int) midiFloat;  // 高音在顶部
-            float fracY = 1f - (midiFloat - (int) midiFloat);
-            float y = yOffset + (rowIdx + fracY) * keyHeight;
+            float y = yOffset + midiToYOffsetFloat(midiFloat, wkiRefCurve, keyHeight);
 
             if (hasPrev) {
                 float alpha = ConfidenceAlpha.toAlpha((float) ev.getProbability());
@@ -1182,13 +1239,15 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     }
 
     /**
-     * v7 计算事件的显示颜色：考虑声区切换点前后 50ms 的颜色混合过渡。
+     * v7.3 计算事件的显示颜色：考虑声区切换点前后 125ms 的颜色混合过渡（smoothstep 软插值）。
      *
-     * <p>切换点 T（register 从 oldReg 变为 newReg）附近：
+     * <p>切换点 T（register 从 oldReg 变为 newReg）附近，总过渡窗口 250ms：
      * <ul>
-     *   <li>t ∈ [T-50, T]: 比例 ratio = (t-(T-50))/100 ∈ [0, 0.5]，从 oldColor 渐变到 50/50 混合</li>
-     *   <li>t ∈ [T, T+50]: 比例 ratio ∈ [0.5, 1]，从 50/50 混合渐变到 newColor</li>
-     *   <li>超出 ±50ms 窗口：用事件自身声区纯色</li>
+     *   <li>线性比例 ratio = (t-(T-125))/250 ∈ [0, 1]</li>
+     *   <li>smoothstep(ratio) = ratio²·(3-2·ratio)：边缘柔和、中段较陡，避免颜色突变</li>
+     *   <li>t ∈ [T-125, T]: smoothstep ∈ [0, 0.5]，从 oldColor 渐变到 50/50 混合</li>
+     *   <li>t ∈ [T, T+125]: smoothstep ∈ [0.5, 1]，从 50/50 混合渐变到 newColor</li>
+     *   <li>超出 ±125ms 窗口：用事件自身声区纯色</li>
      * </ul>
      * 多个切换点在范围内时取最近的。
      */
@@ -1203,7 +1262,7 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         int bestIdx = -1;
         for (int i = 0; i < switchTimes.size(); i++) {
             long dist = Math.abs(t - switchTimes.get(i));
-            if (dist < bestDist && dist <= 50) {
+            if (dist < bestDist && dist <= 125) {
                 bestDist = dist;
                 bestIdx = i;
             }
@@ -1211,15 +1270,17 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         if (bestIdx < 0) return baseColor;
 
         long T = switchTimes.get(bestIdx);
-        float ratio = (t - (T - 50)) / 100f;
+        float ratio = (t - (T - 125)) / 250f;
         if (ratio < 0f) ratio = 0f;
         if (ratio > 1f) ratio = 1f;
+        // smoothstep 软插值：边缘柔和、中段较陡，颜色过渡更平滑
+        float smoothRatio = ratio * ratio * (3f - 2f * ratio);
 
         int oldColor = (switchOld.get(bestIdx) == Register.NONE)
                 ? colorAccentCyan : switchOld.get(bestIdx).getColor();
         int newColor = (switchNew.get(bestIdx) == Register.NONE)
                 ? colorAccentCyan : switchNew.get(bestIdx).getColor();
-        return RegisterColorUtils.mixColor(oldColor, newColor, ratio);
+        return RegisterColorUtils.mixColor(oldColor, newColor, smoothRatio);
     }
 
     /**
@@ -1263,23 +1324,20 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         highlightMidi = closest.getMidi();  // 同步键盘高亮
 
         float midiFloat = closest.getMidi() + (float) closest.getCents() / 100f;
-        int rowIdx = hi - (int) midiFloat;
-        float fracY = 1f - (midiFloat - (int) midiFloat);
-        float y = yOffset + (rowIdx + fracY) * keyHeight;
+        int wkiRefLabel = computeWkiRef(hi);
+        float y = yOffset + midiToYOffsetFloat(midiFloat, wkiRefLabel, keyHeight);
 
         String text = closest.getNoteName() + " "
                 + String.format("%.0f", closest.getFrequency()) + "Hz";
         if (registerDisplayEnabled && closest.getRegister() != Register.NONE) {
             text += " · " + closest.getRegister().getDisplayName();
         }
-        float textW = labelTextPaint.measureText(text);
+        // v7.2 需求 5：标签放在定位轴右侧、左对齐，取消背景遮罩
+        //   左对齐保证信息变多也只向右扩展，不会向左越过定位轴
         float pad = 6f * getResources().getDisplayMetrics().density;
-        RectF bg = new RectF(
-                playheadX + 12f, y - textSize - pad,
-                playheadX + 12f + textW + pad * 2, y + pad);
-        c.drawRoundRect(bg, barCorner, barCorner, labelBgPaint);
-        c.drawText(text, bg.left + pad,
-                y - pad / 2f - (labelTextPaint.ascent() + labelTextPaint.descent()) / 2f,
+        labelTextPaint.setTextAlign(Paint.Align.LEFT);
+        c.drawText(text, playheadX + pad,
+                y - (labelTextPaint.ascent() + labelTextPaint.descent()) / 2f,
                 labelTextPaint);
     }
 
@@ -1305,8 +1363,11 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
         return lo;
     }
 
-    /** 绘制顶部波形概览条。v7.2：x 起点 = labelWidth（钢琴键右侧），避免被键栏覆盖。 */
-    private void drawWaveform(Canvas c, int w, float waveformHeight) {
+    /**
+     * 绘制顶部波形概览条。v7.2：x 起点 = labelWidth（钢琴键右侧），避免被键栏覆盖。
+     * v7.2 需求 6：播放模式下绘制高亮矩形标记当前曲线可视区间，支持拖动 seek。
+     */
+    private void drawWaveform(Canvas c, int w, float waveformHeight, float playheadX, float pxPerMs) {
         float xStart = labelWidth;
         float drawW = w - labelWidth;
         if (drawW <= 0) return;  // 防御：宽度不足时不绘制
@@ -1323,6 +1384,20 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 float x = xStart + i * barW;
                 c.drawRect(x, midY - barH / 2f, x + barW - 0.5f, midY + barH / 2f, waveformBarPaint);
             }
+        }
+        // v7.2 需求 6：高亮矩形（仅播放模式 + 有时长）
+        // 矩形显示当前曲线可视区间在整段音频中的位置
+        if (playbackMode && durationMs > 0 && pxPerMs > 0) {
+            float visibleTimeSpanMs = drawW / pxPerMs;  // 曲线区可视时间宽度
+            float viewLeftMs = getViewPositionMs() - (long)((playheadX - labelWidth) / pxPerMs);
+            // 钳制到 [0, durationMs - visibleTimeSpanMs]，避免矩形越界
+            float clampedLeft = Math.max(0, Math.min(viewLeftMs, durationMs - visibleTimeSpanMs));
+            float rectLeft = xStart + drawW * (clampedLeft / durationMs);
+            float rectW = drawW * (Math.min(visibleTimeSpanMs, durationMs) / durationMs);
+            // 钳制矩形右边界不超过 w
+            float rectRight = Math.min(rectLeft + rectW, w);
+            c.drawRect(rectLeft, 0, rectRight, waveformHeight, waveformHighlightPaint);
+            c.drawRect(rectLeft, 0, rectRight, waveformHeight, waveformHighlightStrokePaint);
         }
         // 播放头竖线
         if (waveformDurationMs > 0) {
@@ -1350,13 +1425,35 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             // v7.2 需求 5：波形 x 范围 = labelWidth → w，左侧属于琴键区
             if (downY < waveformHeight && downX >= labelWidth
                     && waveformPeaks != null && waveformDurationMs > 0) {
+                // v7.2 需求 6：播放模式下开启波形拖动 seek（拖动高亮矩形实时定位曲线）
+                if (playbackMode && waveformSeekListener != null) {
+                    waveformDragging = true;
+                    waveformDragStartX = downX;
+                    waveformDragStartMs = getViewPositionMs();
+                    cancelScrollAnimator();
+                    if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+                    // 拖动波形时曲线回归播放头位置，确保 seek 后曲线视图对齐
+                    resetScrollX();
+                }
                 return true;
             }
             if (downX < labelWidth) {
                 return true; // 琴键区，等待 ACTION_UP 处理
             }
+        } else if (event.getAction() == MotionEvent.ACTION_MOVE) {
+            // v7.2 需求 6：波形区拖动 seek（仅在播放模式 + 已开启 waveformDragging 时）
+            if (waveformDragging && waveformSeekListener != null) {
+                float ex = event.getX();
+                float drawW = getWidth() - labelWidth;
+                if (drawW <= 0) return true;
+                long tapMs = (long) (((ex - labelWidth) / drawW) * waveformDurationMs);
+                tapMs = Math.max(0, Math.min(tapMs, waveformDurationMs));
+                waveformSeekListener.onWaveformSeek(tapMs);
+                return true;
+            }
         } else if (event.getAction() == MotionEvent.ACTION_CANCEL) {
             // 触摸被系统取消（如父 View 拦截）：结束交互，清除冻结
+            waveformDragging = false;  // v7.2 需求 6：清除波形拖动状态
             onInteractionEnd();
             return true;
         } else if (event.getAction() == MotionEvent.ACTION_UP) {
@@ -1367,11 +1464,16 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
             // v7.2 需求 5：x 范围 = labelWidth → w，反算时间用 (ex - labelWidth) / (w - labelWidth)
             if (ey < waveformHeight && ex >= labelWidth
                     && waveformPeaks != null && waveformDurationMs > 0) {
+                boolean wasDragging = waveformDragging;
+                waveformDragging = false;  // v7.2 需求 6：清除波形拖动状态
                 if (!playbackMode) {
                     // 录制模式：不允许跳转，结束交互（触发冻结解除 + 回正）
                     onInteractionEnd();
+                } else if (wasDragging) {
+                    // v7.2 需求 6：拖动结束 — 最后位置已在 MOVE 中实时 seek，无需再次跳转
+                    onInteractionEnd();
                 } else if (tapListener != null) {
-                    // 播放模式：按 X 比例反算时间，定位播放
+                    // 播放模式纯点击：按 X 比例反算时间，定位播放
                     float drawW = getWidth() - labelWidth;
                     long tapMs = (long) (((ex - labelWidth) / drawW) * waveformDurationMs);
                     tapMs = Math.max(0, Math.min(tapMs, waveformDurationMs));
@@ -1382,12 +1484,12 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
 
             // 2) 琴键区点击 → 播放对应标准钢琴音色 + 持续高亮（所有模式均生效）
             if (ex < labelWidth && keyListener != null) {
-                // 反算 y 对应的 MIDI 音符号
+                // 反算 y 对应的 MIDI 音符号（2:1 非均匀映射）
                 if (lastKeyHeight > 0) {
-                    int rowIdx = Math.round((ey - lastYOffset) / lastKeyHeight);
-                    int midi = midiHi - rowIdx;
+                    int wkiRefTouch = computeWkiRef(midiHi);
+                    float mf = yToMidiFloat(ey - lastYOffset, wkiRefTouch, lastKeyHeight);
+                    int midi = Math.round(mf);
                     if (midi >= midiLo && midi <= midiHi) {
-                        // 设置持续高亮（按其他键时自动切换）
                         sustainedHighlightMidi = midi;
                         keyListener.onPianoKey(midi);
                     }
@@ -1409,10 +1511,23 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
                 float dy = Math.abs(ey - downY);
                 if (dx < 20f && dy < 20f && tapListener != null) {
                     float pxPerMs = pxPerSec / 1000f;
+                    // 点击定位轴右侧(ex>playheadX)→未来时间(+)，左侧→过去时间(-)
+                    // tapTimeMs 必须在重置冻结前计算：冻结期 getViewPositionMs 用
+                    // frozenRefMs - scrolled 反映用户当前查看的位置，重置后则变为实时播放位置
                     long tapTimeMs = getViewPositionMs()
-                            + (long) ((lastPlayheadX - ex) / pxPerMs);
-                    float midiFloat = midiHi - (ey - lastYOffset) / lastKeyHeight;
+                            + (long) ((ex - lastPlayheadX) / pxPerMs);
+                    int wkiRefTap = computeWkiRef(midiHi);
+                    float midiFloat = yToMidiFloat(ey - lastYOffset, wkiRefTap, lastKeyHeight);
                     tapListener.onTap(tapTimeMs, midiFloat);
+                    // 修复：滑动后冻结期内点击跳转不准。
+                    // 根因：跳转后视图仍冻结，渲染在旧位置("附近")，1s后解冻 scrollX→0 才 snap。
+                    // 修复：onTap seek 完成后立即重置冻结状态 + scrollX，使下一帧渲染在新位置。
+                    freezeActive = false;
+                    freezeEndTimeMs = 0;
+                    scrollX = 0f;
+                    wasFrozen = false;
+                    if (scroller != null && !scroller.isFinished()) scroller.forceFinished(true);
+                    cancelScrollAnimator();
                 } else {
                     // 拖动结束：触发冻结延迟（1s 后恢复播放驱动）
                     onInteractionEnd();
@@ -1429,6 +1544,70 @@ public class PianoRollView extends SurfaceView implements SurfaceHolder.Callback
     private static boolean isBlackKey(int midi) {
         int pc = midi % 12;
         return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+    }
+
+    // ==================== 2:1 非均匀 MIDI→Y 映射 ====================
+    // 白键高度 = 2u，黑键高度 = 1u（u = keyHeight）。
+    // 白键顺序排列，黑键居中于两白键交界（1u），导致 E-F/B-C 间距是其他半音的 2 倍。
+
+    /** 白键在八度内的 pitch class：C=0, D=2, E=4, F=5, G=7, A=9, B=11。 */
+    private static final int[] WHITE_PC = {0, 2, 4, 5, 7, 9, 11};
+
+    /** 计算 MIDI 0（C-1，白键）到指定音的白键索引。
+     *  黑键返回其下方白键的索引（即 midi-1 的白键索引）。 */
+    private static int whiteKeyIndex(int midi) {
+        if (midi < 0) midi = 0;
+        if (isBlackKey(midi)) midi = midi - 1;
+        int octave = midi / 12;
+        int pc = midi % 12;
+        int idxInOctave = 0;
+        for (int i = 0; i < WHITE_PC.length; i++) {
+            if (WHITE_PC[i] == pc) { idxInOctave = i; break; }
+        }
+        return octave * 7 + idxInOctave;
+    }
+
+    /** 顶部参考白键索引（用于 Y 映射的基准）。
+     *  midiHi 为白键时 = whiteKeyIndex(midiHi)；为黑键时 = whiteKeyIndex(midiHi+1)，
+     *  确保黑键 midiHi 完整显示在顶部。 */
+    private static int computeWkiRef(int hi) {
+        return isBlackKey(hi) ? whiteKeyIndex(hi + 1) : whiteKeyIndex(hi);
+    }
+
+    /** 2:1 非均匀布局中 MIDI 音符的 Y 中心（相对 yOffset，向下为正）。
+     *  unit = 黑键高度 = keyHeight，白键高度 = 2 * unit。 */
+    private static float midiToYOffset(int midi, int wkiRef, float unit) {
+        int wki = whiteKeyIndex(midi);
+        if (isBlackKey(midi)) {
+            // 黑键中心 = 下方白键(wki)与上方白键(wki+1)的交界处
+            return (wkiRef - wki) * 2f * unit;
+        } else {
+            // 白键中心 = 2u 跨度的中点
+            return (wkiRef - wki) * 2f * unit + unit;
+        }
+    }
+
+    /** 分数 MIDI 的 Y 中心（相邻半音间线性插值，用于曲线渲染）。 */
+    private static float midiToYOffsetFloat(float midiFloat, int wkiRef, float unit) {
+        int midiLoInt = (int) Math.floor(midiFloat);
+        float frac = midiFloat - midiLoInt;
+        float yLo = midiToYOffset(midiLoInt, wkiRef, unit);
+        float yHi = midiToYOffset(midiLoInt + 1, wkiRef, unit);
+        return yLo + (yHi - yLo) * frac;
+    }
+
+    /** Y 位置反算为分数 MIDI（用于触摸事件，线性扫描找最近区间）。 */
+    private float yToMidiFloat(float y, int wkiRef, float unit) {
+        for (int m = midiHi + 1; m > midiLo - 1; m--) {
+            float yM = midiToYOffset(m, wkiRef, unit);          // m 的 Y（音高高，Y 小）
+            float yMminus1 = midiToYOffset(m - 1, wkiRef, unit); // m-1 的 Y（音高低，Y 大）
+            if (yM <= y && y <= yMminus1) {
+                float frac = (yMminus1 - y) / (yMminus1 - yM);
+                return m - 1 + frac;
+            }
+        }
+        if (y < midiToYOffset(midiHi, wkiRef, unit)) return midiHi;
+        return midiLo;
     }
 
     /** 把颜色色相按 cents 偏移（±30 cents → ±18°）。 */

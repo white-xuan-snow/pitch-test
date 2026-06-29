@@ -257,6 +257,54 @@ public class SettingsSheet extends DialogFragment {
         layout.addView(tvFreeze);
         layout.addView(sbFreeze);
 
+        // v7.2 需求 7：波形图高度比例（0.08~0.30，步进 0.01）
+        final TextView tvWaveH = new TextView(requireContext());
+        tvWaveH.setText("波形高度: " + String.format("%.2f", settings.getWaveformHeightRatio()));
+        SeekBar sbWaveH = makeSeekBar(8, 30, Math.round(settings.getWaveformHeightRatio() * 100));
+        sbWaveH.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                float val = (v + 8) / 100f;  // makeSeekBar 以 min=8 为偏移，需加回
+                settings.setWaveformHeightRatio(val);
+                tvWaveH.setText("波形高度: " + String.format("%.2f", val));
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvWaveH);
+        layout.addView(sbWaveH);
+
+        // v7.2 需求 7：播放头位置比例（0.10~0.40，步进 0.01）
+        final TextView tvPlayhead = new TextView(requireContext());
+        tvPlayhead.setText("播放头位置: " + String.format("%.2f", settings.getPlayheadPositionRatio()));
+        SeekBar sbPlayhead = makeSeekBar(10, 40, Math.round(settings.getPlayheadPositionRatio() * 100));
+        sbPlayhead.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                float val = (v + 10) / 100f;  // makeSeekBar 以 min=10 为偏移，需加回
+                settings.setPlayheadPositionRatio(val);
+                tvPlayhead.setText("播放头位置: " + String.format("%.2f", val));
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvPlayhead);
+        layout.addView(sbPlayhead);
+
+        // v7.2 需求 7：曲线笔触宽度（1.0~8.0，步进 0.5）
+        final TextView tvStroke = new TextView(requireContext());
+        tvStroke.setText("曲线笔触: " + String.format("%.1f", settings.getCurveStrokeWidth()) + "px");
+        SeekBar sbStroke = makeSeekBar(2, 16, Math.round(settings.getCurveStrokeWidth() * 2));
+        sbStroke.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean fromUser) {
+                float val = (v + 2) / 2f;  // makeSeekBar 以 min=2 为偏移，需加回；除以 2 还原 0.5 步进
+                settings.setCurveStrokeWidth(val);
+                tvStroke.setText("曲线笔触: " + String.format("%.1f", val) + "px");
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        layout.addView(tvStroke);
+        layout.addView(sbStroke);
+
         root.addView(layout);
         return new MaterialAlertDialogBuilder(requireContext())
                 .setTitle("设置")

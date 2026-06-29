@@ -5,6 +5,8 @@
     <string name="btn_mic">麦克风</string>
     <string name="btn_system">系统</string>
     <string name="btn_settings">设置</string>
+    <string name="btn_record">录制</string>
+    <string name="btn_play">播放</string>
     <string name="status_hint">请选择音频源</string>
     <string name="notif_channel">音高采集</string>
     <string name="notif_title_mic">正在采集麦克风</string>
