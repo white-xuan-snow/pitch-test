@@ -11,6 +11,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 读取音频文件（Android 13+ 细分媒体权限） -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- 悬浮窗：系统录制时显示音高悬浮卡片 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:allowBackup="true"
@@ -35,6 +37,11 @@
             android:name=".service.CaptureService"
             android:exported="false"
             android:foregroundServiceType="microphone|mediaProjection" />
+
+        <!-- 悬浮窗服务：系统录制时显示实时音高卡片（无需前台服务类型） -->
+        <service
+            android:name=".service.FloatingPitchService"
+            android:exported="false" />
 
     </application>
 

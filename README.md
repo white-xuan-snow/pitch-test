@@ -737,6 +737,52 @@ cancelScrollAnimator();
 | `core-dsp/.../register/ConfidenceAlpha.java` | smoothstep 软插值（0.15–0.85） |
 | `core-dsp/.../register/ConfidenceAlphaTest.java` | 8 个测试用例更新 |
 
+## 系统录制悬浮窗模式
+
+系统录制（MediaProjection）时，可选择「留在应用」或「悬浮窗模式」。悬浮窗模式让你在切到其他 App（看视频、听音乐）时，屏幕上始终飘着一个小窗口，实时显示当前音高频率与声区。
+
+### 使用流程
+1. 点击「系统」按钮
+2. 授权屏幕采集
+3. 弹出选择对话框：
+   - **留在应用**：在 Activity 内显示音高曲线（默认行为，不变）
+   - **悬浮窗模式**：切到悬浮窗显示
+4. 选「悬浮窗模式」：
+   - 已授权悬浮窗权限 → 悬浮窗立刻出现，开始录制
+   - 未授权 → 跳转系统设置页，开启「显示在其他应用上层」后返回重试
+
+### 悬浮窗显示
+- **音名**：如 `A4`（24sp 加粗，主色）
+- **频率**：如 `440.0 Hz`（12sp，次要色）
+- **声区**：如 `真声`/`弱混`/`头声`（14sp，带声区对应颜色）
+- 未发声时：音名 `—`、频率 `静音`、声区 `无`
+
+### 悬浮窗交互
+- **拖动**：按住悬浮窗任意位置（除关闭按钮外）拖动，松手停留
+- **关闭按钮**：右上角 X，点击后停止录制并关闭悬浮窗
+- **自动关闭**：录制因任何原因停止时，悬浮窗自动关闭
+
+### 权限
+- `SYSTEM_ALERT_WINDOW`（悬浮窗权限）：首次选择悬浮窗模式时引导用户授权
+
+### 涉及文件
+| 文件 | 作用 |
+|------|------|
+| `app/.../service/FloatingPitchService.java` | 新建：悬浮窗 Service，WindowManager 显示可拖动卡片 |
+| `app/res/layout/floating_pitch.xml` | 新建：悬浮窗布局（音名/频率/声区/关闭按钮） |
+| `app/res/drawable/bg_floating_pitch.xml` | 新建：半透明深色圆角背景 |
+| `app/res/drawable/ic_close.xml` | 新建：关闭按钮矢量图标 |
+| `AndroidManifest.xml` | 新增 SYSTEM_ALERT_WINDOW 权限 + 注册 FloatingPitchService |
+| `app/.../MainActivity.java` | 选择对话框 + 权限校验 + 音高事件转发 + 停止时关闭悬浮窗 |
+| `app/res/values/strings.xml` | 新增 4 条字符串 |
+
+### 数据流
+```
+CaptureService.sink → MainActivity.createPitchSink
+  → (floatingMode=true) FloatingPitchService.updatePitch(ev)
+  → 主线程刷新悬浮窗音名/频率/声区
+```
+
 ## 构建
 
 ```bash

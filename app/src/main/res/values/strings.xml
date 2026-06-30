@@ -14,4 +14,10 @@
     <string name="register_placeholder">声区分析：待接入</string>
     <string name="recording_hint">录制中…</string>
     <string name="recording_disabled_hint">导入文件不支持录制</string>
+
+    <!-- 系统录制悬浮窗模式 -->
+    <string name="dialog_stay_in_app">留在应用</string>
+    <string name="dialog_floating_window">悬浮窗模式</string>
+    <string name="dialog_select_mode_title">选择录制显示模式</string>
+    <string name="floating_permission_hint">需要悬浮窗权限，请在设置中开启后重试</string>
 </resources>

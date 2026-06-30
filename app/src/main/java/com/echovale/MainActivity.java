@@ -74,6 +74,8 @@ public class  MainActivity extends AppCompatActivity {
     private ActivityResultLauncher<String[]> permLauncher;
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private boolean isRecording = false;
+    /** 悬浮窗模式：系统录制时是否将音高事件转发到 FloatingPitchService。 */
+    private boolean floatingMode = false;
     private SessionState sessionState = SessionState.IDLE;
     private SourceKind currentSourceKind = null;
     private int savedResultCode;
@@ -263,12 +265,12 @@ public class  MainActivity extends AppCompatActivity {
             }
         });
 
-        // 系统内录：先请求屏幕采集授权 → 启动服务
+        // 系统内录：先请求屏幕采集授权 → 选择显示模式 → 启动服务
         screenCaptureLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> {
                     if (result.getResultCode() == RESULT_OK && result.getData() != null) {
-                        startSystem(result.getResultCode(), result.getData());
+                        showSystemRecordModeDialog(result.getResultCode(), result.getData());
                     } else {
                         Toast.makeText(this, "需要屏幕采集授权", Toast.LENGTH_SHORT).show();
                     }
@@ -450,6 +452,34 @@ public class  MainActivity extends AppCompatActivity {
         timelineBar.setPlaying(false);
     }
 
+    /** 系统录制授权成功后，让用户选择留在应用或悬浮窗模式。 */
+    private void showSystemRecordModeDialog(int resultCode, Intent data) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.dialog_select_mode_title)
+                .setItems(new CharSequence[]{
+                        getString(R.string.dialog_stay_in_app),
+                        getString(R.string.dialog_floating_window)
+                }, (dialog, which) -> {
+                    if (which == 0) {
+                        floatingMode = false;
+                        startSystem(resultCode, data);
+                    } else {
+                        if (android.provider.Settings.canDrawOverlays(this)) {
+                            floatingMode = true;
+                            startSystem(resultCode, data);
+                            startService(new Intent(this, com.echovale.service.FloatingPitchService.class));
+                        } else {
+                            Toast.makeText(this, R.string.floating_permission_hint, Toast.LENGTH_LONG).show();
+                            Intent permIntent = new Intent(
+                                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    android.net.Uri.parse("package:" + getPackageName()));
+                            startActivity(permIntent);
+                        }
+                    }
+                })
+                .show();
+    }
+
     /** 启动系统内录前台服务（C5 时序：用户已授权 → 服务内 getMediaProjection）。 */
     private void startSystem(int resultCode, Intent data) {
         pianoRoll.clearWaveform();
@@ -486,6 +516,10 @@ public class  MainActivity extends AppCompatActivity {
             pianoRoll.onPitchEvent(ev);
             clipBuffer.append(ev);
             tvStatus.setText(ev.toString());
+            // 悬浮窗模式：转发音高事件给悬浮窗实时刷新
+            if (floatingMode) {
+                com.echovale.service.FloatingPitchService.updatePitch(ev);
+            }
             // 更新时间轴位置
             if (isRecording) {
                 timelineBar.setDuration(pianoRoll.getSessionDurationMs());
@@ -591,6 +625,11 @@ public class  MainActivity extends AppCompatActivity {
 
     /** 停止录制，完成缓存。 */
     private void stopRecording() {
+        // 悬浮窗模式：停止录制时同步关闭悬浮窗
+        if (floatingMode) {
+            stopService(new Intent(this, com.echovale.service.FloatingPitchService.class));
+            floatingMode = false;
+        }
         isRecording = false;
         sessionState = SessionState.IDLE;
         timelineBar.setRecording(false);
